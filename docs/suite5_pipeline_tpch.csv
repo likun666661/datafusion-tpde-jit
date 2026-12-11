@@ -1,0 +1,31 @@
+query,threads,contender,compile_us,exec_ms,speedup_vs_df,verified
+Q6,1,DataFusion-Native,0.000,15.647,1.000000,true
+Q6,1,DataFusion+TPDE-JIT (Branchless),46.209,24.548,0.637410,true
+Q6,1,DataFusion+TPDE-JIT (NeonSimd),36.875,14.903,1.049914,true
+Q6,1,Cranelift-JIT,129.750,14.990,1.043826,true
+Q6,1,Rust-AOT (-O3),0.000,16.669,0.938712,true
+Q6,8,DataFusion-Native,0.000,4.618,1.000000,true
+Q6,8,DataFusion+TPDE-JIT (Branchless),26.042,6.518,0.708505,true
+Q6,8,DataFusion+TPDE-JIT (NeonSimd),29.333,4.124,1.119772,true
+Q6,8,Cranelift-JIT,119.875,3.889,1.187471,true
+Q6,8,Rust-AOT (-O3),0.000,4.349,1.061882,true
+Q1,1,DataFusion-Native,0.000,120.016,1.000000,true
+Q1,1,DataFusion+TPDE-JIT (Branchless),34.875,36.705,3.269773,true
+Q1,1,DataFusion+TPDE-JIT (NeonSimd),35.875,38.657,3.104620,true
+Q1,1,Cranelift-JIT,162.166,31.416,3.820178,true
+Q1,1,Rust-AOT (-O3),0.000,29.248,4.103454,true
+Q1,8,DataFusion-Native,0.000,28.593,1.000000,true
+Q1,8,DataFusion+TPDE-JIT (Branchless),33.541,11.132,2.568394,true
+Q1,8,DataFusion+TPDE-JIT (NeonSimd),41.958,10.361,2.759709,true
+Q1,8,Cranelift-JIT,165.250,8.650,3.305305,true
+Q1,8,Rust-AOT (-O3),0.000,7.747,3.690670,true
+100K-Group,1,DataFusion-Native,0.000,57.630,1.000000,true
+100K-Group,1,DataFusion+TPDE-JIT (Branchless),36.584,45.388,1.269730,true
+100K-Group,1,DataFusion+TPDE-JIT (NeonSimd),40.166,42.571,1.353751,true
+100K-Group,1,Cranelift-JIT,156.500,47.739,1.207207,true
+100K-Group,1,Rust-AOT (-O3),0.000,229.238,0.251399,true
+100K-Group,8,DataFusion-Native,0.000,27.838,1.000000,true
+100K-Group,8,DataFusion+TPDE-JIT (Branchless),37.125,37.535,0.741645,true
+100K-Group,8,DataFusion+TPDE-JIT (NeonSimd),35.875,36.608,0.760431,true
+100K-Group,8,Cranelift-JIT,129.292,59.858,0.465068,true
+100K-Group,8,Rust-AOT (-O3),0.000,90.489,0.307640,true

@@ -1,0 +1,16 @@
+[package]
+name = "jit-bench"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+arrow.workspace = true
+datafusion.workspace = true
+datafusion-tpde-jit.workspace = true
+tpde-aarch64.workspace = true
+tokio.workspace = true
+cranelift-jit = "0.139.0-rc.1"
+cranelift-frontend = "0.139.0-rc.1"
+cranelift-module = "0.139.0-rc.1"
+cranelift-native = "0.139.0-rc.1"
+cranelift-codegen = "0.139.0-rc.1"
