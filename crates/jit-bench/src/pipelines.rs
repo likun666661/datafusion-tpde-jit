@@ -296,16 +296,16 @@ impl PipelineBench {
             }
             let mut groups = Groups::new();
             for row in table.rows() {
-                let (key, prefix) = if self.spec.keys == 0 {
-                    ([0, 0], 0)
-                } else {
-                    ([row[1] as i64, row[2] as i64], 4)
-                };
+                let mut key = [0; 2];
+                for (i, value) in key.iter_mut().enumerate().take(self.spec.keys) {
+                    *value = table.key(row, i).expect("bench keys are non-null");
+                }
                 let mut state = State::default();
                 for (i, a) in self.spec.kinds.iter().enumerate() {
-                    state.count[i] = row[prefix + 2 * i];
+                    let (count, bits) = table.aggregate_state(row, i);
+                    state.count[i] = count;
                     if *a != A::Count {
-                        state.sum[i] = f64::from_bits(row[prefix + 2 * i + 1]);
+                        state.sum[i] = f64::from_bits(bits);
                     }
                 }
                 groups.insert(key, state);

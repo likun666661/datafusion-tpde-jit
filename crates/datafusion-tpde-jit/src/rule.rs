@@ -40,7 +40,7 @@ pub struct JitConfig {
 impl Default for JitConfig {
     fn default() -> Self {
         Self {
-            mode: CodegenMode::Branchless,
+            mode: CodegenMode::default(),
             min_expr_ops: 3,
             min_rows_threshold: 4096,
             force_jit: false,

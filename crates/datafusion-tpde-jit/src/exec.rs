@@ -41,52 +41,85 @@ impl Kernels {
     fn apply<T>(
         &self,
         batch: &RecordBatch,
-        run: impl FnOnce(&CompiledKernel, &[Input<'_>], usize) -> Result<T>,
+        run: impl FnOnce(&[Input<'_>], usize) -> Result<T>,
     ) -> Result<T> {
-        let arrays = self
+        let mut stack = [const { None }; STACK_INPUTS];
+        let mut heap;
+        let casts = if self.inputs.len() <= STACK_INPUTS {
+            &mut stack[..self.inputs.len()]
+        } else {
+            heap = vec![None; self.inputs.len()];
+            &mut heap
+        };
+        for (i, (ty, converted)) in self.inputs.iter().zip(casts.iter_mut()).enumerate() {
+            if *ty == Some(Type::I64) && batch.column(i).data_type() != &DataType::Int64 {
+                *converted = Some(cast(batch.column(i), &DataType::Int64)?);
+            }
+        }
+        let active = self
             .inputs
             .iter()
+            .zip(casts)
             .enumerate()
-            .map(|(i, ty)| match ty {
-                None => Ok(None),
-                Some(Type::I64) if batch.column(i).data_type() != &DataType::Int64 => {
-                    Ok(Some(cast(batch.column(i), &DataType::Int64)?))
-                }
-                _ => Ok(Some(Arc::clone(batch.column(i)))),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut inputs = Vec::with_capacity(arrays.len());
-        for a in &arrays {
-            let Some(a) = a else {
-                inputs.push(Input {
-                    values: InputValues::I64(&[]),
-                    validity: None,
-                });
-                continue;
-            };
-            let values = if let Some(column) = a.as_any().downcast_ref::<Int64Array>() {
-                InputValues::I64(column.values())
-            } else if let Some(column) = a.as_any().downcast_ref::<Float64Array>() {
-                InputValues::F64(column.values())
-            } else if let Some(column) = a.as_any().downcast_ref::<BooleanArray>() {
-                InputValues::Bool {
-                    bytes: column.values().values(),
-                    offset: column.values().offset(),
-                }
-            } else {
-                return Err(DataFusionError::Internal(format!(
-                    "invalid JIT input type {}",
-                    a.data_type()
-                )));
-            };
-            let validity = a
-                .nulls()
-                .filter(|n| n.null_count() != 0)
-                .map(|n| (n.validity(), n.offset()));
-            inputs.push(Input { values, validity });
-        }
-        run(self.kernel(&inputs), &inputs, batch.num_rows())
+            .map(|(i, (ty, converted))| {
+                ty.map(|_| {
+                    converted
+                        .as_deref()
+                        .unwrap_or_else(|| batch.column(i).as_ref())
+                })
+            });
+        with_inputs(self.inputs.len(), active, true, |inputs| {
+            run(inputs, batch.num_rows())
+        })
     }
+}
+
+const STACK_INPUTS: usize = 16;
+
+fn with_inputs<'a, T>(
+    len: usize,
+    arrays: impl Iterator<Item = Option<&'a dyn Array>>,
+    require_physical_type: bool,
+    run: impl FnOnce(&[Input<'a>]) -> Result<T>,
+) -> Result<T> {
+    let empty = Input {
+        values: InputValues::I64(&[]),
+        validity: None,
+    };
+    let mut stack = [empty; STACK_INPUTS];
+    let mut heap;
+    let inputs = if len <= STACK_INPUTS {
+        &mut stack[..len]
+    } else {
+        heap = vec![empty; len];
+        &mut heap
+    };
+    for (input, array) in inputs.iter_mut().zip(arrays) {
+        let Some(array) = array else { continue };
+        let values = if let Some(column) = array.as_any().downcast_ref::<Int64Array>() {
+            InputValues::I64(column.values())
+        } else if let Some(column) = array.as_any().downcast_ref::<Float64Array>() {
+            InputValues::F64(column.values())
+        } else if let Some(column) = array.as_any().downcast_ref::<BooleanArray>() {
+            InputValues::Bool {
+                bytes: column.values().values(),
+                offset: column.values().offset(),
+            }
+        } else if require_physical_type {
+            return Err(DataFusionError::Internal(format!(
+                "invalid JIT input type {}",
+                array.data_type()
+            )));
+        } else {
+            InputValues::I64(&[])
+        };
+        let validity = array
+            .nulls()
+            .filter(|n| n.null_count() != 0)
+            .map(|n| (n.validity(), n.offset()));
+        *input = Input { values, validity };
+    }
+    run(inputs)
 }
 
 /// Execute a compiled row kernel directly over Arrow buffers.
@@ -95,37 +128,13 @@ pub fn project_batch(
     batch: &RecordBatch,
     schema: SchemaRef,
 ) -> Result<RecordBatch> {
-    let arrays: Vec<_> = batch.columns().iter().map(Arc::clone).map(Some).collect();
-    // Benchmark and expression callers use arrays already in their lowered physical types.
-    let inputs = arrays
-        .iter()
-        .map(|a| {
-            let a = a.as_ref().unwrap();
-            let values = if let Some(a) = a.as_any().downcast_ref::<Int64Array>() {
-                InputValues::I64(a.values())
-            } else if let Some(a) = a.as_any().downcast_ref::<Float64Array>() {
-                InputValues::F64(a.values())
-            } else if let Some(a) = a.as_any().downcast_ref::<BooleanArray>() {
-                InputValues::Bool {
-                    bytes: a.values().values(),
-                    offset: a.values().offset(),
-                }
-            } else {
-                InputValues::I64(&[])
-            };
-            Input {
-                values,
-                validity: a
-                    .nulls()
-                    .filter(|n| n.null_count() != 0)
-                    .map(|n| (n.validity(), n.offset())),
-            }
-        })
-        .collect::<Vec<_>>();
-    let output = kernel
-        .project(&inputs, batch.num_rows())
-        .map_err(native_error)?;
-    output_batch(output, schema)
+    let arrays = batch.columns().iter().map(|a| Some(a.as_ref()));
+    with_inputs(batch.num_columns(), arrays, false, |inputs| {
+        let output = kernel
+            .project(inputs, batch.num_rows())
+            .map_err(native_error)?;
+        output_batch(output, schema)
+    })
 }
 
 fn output_batch(output: KernelOutput, schema: SchemaRef) -> Result<RecordBatch> {
@@ -262,7 +271,8 @@ impl<const FILTER: bool> ExecutionPlan for ProjectionPlan<FILTER> {
         let kernels = Arc::clone(&self.kernels);
         let stream = stream
             .map_ok(move |batch| {
-                kernels.apply(&batch, |kernel, inputs, len| {
+                kernels.apply(&batch, |inputs, len| {
+                    let kernel = kernels.kernel(inputs);
                     let output = kernel.project(inputs, len).map_err(native_error)?;
                     output_batch(output, Arc::clone(&result_schema))
                 })
@@ -372,8 +382,13 @@ impl ExecutionPlan for JitFusedFilterAggExec {
         let output = self.output.clone();
         let batches = futures::stream::once(async move {
             let mut state = kernels.fast.aggregate_table().map_err(native_error)?;
+            let mut kernel = &kernels.fast;
             while let Some(batch) = stream.try_next().await? {
-                kernels.apply(&batch, |kernel, inputs, len| {
+                kernels.apply(&batch, |inputs, len| {
+                    // Once nullable state has been merged, keep its per-aggregate counts.
+                    if std::ptr::eq(kernel, &kernels.fast) {
+                        kernel = kernels.kernel(inputs);
+                    }
                     kernel
                         .aggregate(inputs, len, &mut state)
                         .map_err(native_error)
@@ -393,10 +408,7 @@ fn aggregate_batch(
     let rows: Vec<_> = table.rows().collect();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     for key in 0..output.keys {
-        let array = Int64Array::from_iter(
-            rows.iter()
-                .map(|s| (s[3] & (1 << key) != 0).then_some(s[1 + key] as i64)),
-        );
+        let array = Int64Array::from_iter(rows.iter().map(|s| table.key(s, key)));
         let ty = schema.field(key).data_type();
         columns.push(if ty == &DataType::Int64 {
             Arc::new(array)
@@ -404,37 +416,36 @@ fn aggregate_batch(
             cast(&array, ty)?
         });
     }
-    let first = if output.keys == 0 { 0 } else { 4 };
     for (i, &(kind, ty)) in output.aggregates.iter().enumerate() {
-        let count = first + i * 2;
-        let value = count + 1;
         if kind == AggregateKind::Count {
             columns.push(Arc::new(Int64Array::from_iter_values(
-                rows.iter().map(|s| s[count] as i64),
+                rows.iter().map(|s| table.aggregate_state(s, i).0 as i64),
             )));
             continue;
         }
         if kind == AggregateKind::Avg && output.partial {
-            columns.push(Arc::new(UInt64Array::from_iter(
-                rows.iter().map(|s| (s[count] != 0).then_some(s[count])),
-            )));
+            columns.push(Arc::new(UInt64Array::from_iter(rows.iter().map(|s| {
+                let (count, _) = table.aggregate_state(s, i);
+                (count != 0).then_some(count)
+            }))));
         }
         if ty == Type::F64 {
             columns.push(Arc::new(Float64Array::from_iter(rows.iter().map(|s| {
-                (s[count] != 0).then(|| {
-                    let result = f64::from_bits(s[value]);
+                let (count, bits) = table.aggregate_state(s, i);
+                (count != 0).then(|| {
+                    let result = f64::from_bits(bits);
                     if kind == AggregateKind::Avg && !output.partial {
-                        result / s[count] as f64
+                        result / count as f64
                     } else {
                         result
                     }
                 })
             }))));
         } else {
-            columns.push(Arc::new(Int64Array::from_iter(
-                rows.iter()
-                    .map(|s| (s[count] != 0).then_some(s[value] as i64)),
-            )));
+            columns.push(Arc::new(Int64Array::from_iter(rows.iter().map(|s| {
+                let (count, bits) = table.aggregate_state(s, i);
+                (count != 0).then_some(bits as i64)
+            }))));
         }
     }
     Ok(RecordBatch::try_new_with_options(

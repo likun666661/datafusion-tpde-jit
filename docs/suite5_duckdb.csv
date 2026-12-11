@@ -1,7 +1,7 @@
 query,threads,contender,compile_us,exec_ms,speedup_vs_df,verified
-Q6,1,DuckDB 2.0.1,,17.060000,0.917175,true
-Q1,1,DuckDB 2.0.1,,63.679500,1.884688,true
-100K-Group,1,DuckDB 2.0.1,,86.557291,0.665802,true
-Q6,8,DuckDB 2.0.1,,4.460375,1.035339,true
-Q1,8,DuckDB 2.0.1,,13.441459,2.127224,true
-100K-Group,8,DuckDB 2.0.1,,46.570917,0.597755,true
+Q6,1,DuckDB 2.0.1,,16.873333,0.941960,true
+Q1,1,DuckDB 2.0.1,,64.356334,1.811958,true
+100K-Group,1,DuckDB 2.0.1,,89.067125,0.653339,true
+Q6,8,DuckDB 2.0.1,,4.372833,1.108663,true
+Q1,8,DuckDB 2.0.1,,13.359750,1.947417,true
+100K-Group,8,DuckDB 2.0.1,,43.273875,0.721567,true

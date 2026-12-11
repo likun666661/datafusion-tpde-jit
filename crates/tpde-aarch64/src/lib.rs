@@ -25,5 +25,7 @@ impl std::error::Error for Error {}
 /// Shared buffer ABI for the independent benchmark compiler.
 #[doc(hidden)]
 pub mod abi {
-    pub use crate::codegen::{Args, DIRECT_SIZE, HASH_MULTIPLIER, RawInput, RawOutput};
+    pub use crate::codegen::{
+        Args, DIRECT_SIZE, HASH_MULTIPLIER, RESIZE_FLAG, RawInput, RawOutput,
+    };
 }

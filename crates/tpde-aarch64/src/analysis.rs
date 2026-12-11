@@ -1,4 +1,4 @@
-use crate::ir::{Binary, Op, Program, Value};
+use crate::ir::{Binary, Op, Program, Type, Value};
 
 /// Backward use chains in reverse order. Each node belongs to the row loop (loop depth one).
 pub(crate) struct Analysis {
@@ -57,5 +57,36 @@ impl Analysis {
 
     pub fn active(&self, v: Value) -> bool {
         !self.uses[v].is_empty()
+    }
+
+    /// Peak simultaneous register demand, including a node's result and operands.
+    pub fn register_pressure(&self, program: &Program, simd: bool) -> [usize; 2] {
+        let nodes = program.nodes();
+        let mut live = [0; 2];
+        let mut peak = [0; 2];
+        let bank = |v: Value| usize::from(simd || nodes[v].ty == Type::F64);
+        let mask = usize::from(simd);
+        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| self.active(*i)) {
+            live[bank(i)] += 1;
+            live[mask] += usize::from(self.nullable[i]);
+            for j in 0..2 {
+                peak[j] = peak[j].max(live[j]);
+            }
+            let operands = node.op.operands();
+            for (j, operand) in operands.into_iter().enumerate() {
+                if let Some(op) = operand
+                    && self.uses[op][0] == i
+                    && !operands[..j].contains(&operand)
+                {
+                    live[bank(op)] -= 1;
+                    live[mask] -= usize::from(self.nullable[op]);
+                }
+            }
+            if self.predicate_at == Some(i) && self.uses[i][0] == i {
+                live[bank(i)] -= 1;
+                live[mask] -= usize::from(self.nullable[i]);
+            }
+        }
+        peak
     }
 }

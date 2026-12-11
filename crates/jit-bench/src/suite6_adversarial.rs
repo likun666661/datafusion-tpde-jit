@@ -60,6 +60,7 @@ async fn aggregate_case(
     let forced_plan = forced.explain();
     let guarded_plan = guarded.explain();
     if !forced_plan.contains("JitFusedFilterAggExec")
+        || (matches!(work, Aggregate::MemBw) && !forced_plan.contains("mode=NeonSimd"))
         || guarded_plan.contains("JitFusedFilterAggExec")
     {
         return Err(format!(

@@ -277,3 +277,57 @@ async fn dictionary_and_null_groups_match_partial_merges() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn compact_groups_widen_when_nulls_arrive_between_non_null_batches() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, false),
+        Field::new("v", DataType::Float64, true),
+    ]));
+    let batch = |a: Vec<Option<i64>>, values: Vec<Option<f64>>| {
+        let b = Arc::new(Int64Array::from(vec![1; a.len()]));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(a)),
+                b,
+                Arc::new(Float64Array::from(values)),
+            ],
+        )
+    };
+    let batches = vec![
+        batch(
+            vec![Some(1), Some(9), Some(-2)],
+            vec![Some(2.), Some(5.), Some(11.)],
+        )?,
+        batch(vec![Some(1), Some(9), None], vec![None, Some(7.), Some(3.)])?,
+        batch(
+            vec![Some(1), Some(9), Some(-2)],
+            vec![Some(13.), Some(17.), Some(19.)],
+        )?,
+    ];
+    let table = Arc::new(MemTable::try_new(schema, vec![batches])?);
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(3);
+    let native = SessionContext::new_with_config(config.clone());
+    let (jit, _) = jit_session_with_rule(
+        config,
+        JitConfig {
+            force_jit: true,
+            ..Default::default()
+        },
+    );
+    native.register_table("t", table.clone())?;
+    jit.register_table("t", table)?;
+    for sql in [
+        "SELECT a, COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) FROM t GROUP BY a ORDER BY a NULLS FIRST",
+        "SELECT a, b, COUNT(v), SUM(v), AVG(v) FROM t GROUP BY a, b ORDER BY a NULLS FIRST, b",
+    ] {
+        let plan = explain(&jit, sql).await?;
+        assert!(plan.contains("mode=NeonSimd"), "{plan}");
+        assert_exact(&query(&native, sql).await?, &query(&jit, sql).await?, sql);
+    }
+    Ok(())
+}

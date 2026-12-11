@@ -281,7 +281,15 @@ fn compact_groups_reuse_state_after_hashed_and_rejected_batches() {
         }
         let rows = groups
             .rows()
-            .map(|row| (row[1], row[2], row[4], f64::from_bits(row[5])))
+            .map(|row| {
+                let (count, bits) = groups.aggregate_state(row, 0);
+                (
+                    groups.key(row, 0).unwrap(),
+                    groups.key(row, 1).unwrap(),
+                    count,
+                    f64::from_bits(bits),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(rows, [(1, 0, 3, 12.0), (9, 1, 2, 8.0)]);
     }
@@ -312,17 +320,207 @@ fn vector_global_reduce_merges_multiple_batches_and_masks_invalid_lanes() {
     );
     let kernel = CompiledKernel::compile(&program, CodegenMode::NeonSimd, true).unwrap();
     let mut state = kernel.aggregate_table().unwrap();
-    for _ in 0..2 {
+    for repeats in [1, 3, 5] {
+        let values = [f64::NAN, -f64::NAN, 2.0, 4.0, 8.0].repeat(repeats);
+        let keys = [0, 1, 1, 0, 1].repeat(repeats);
+        let offset = 3;
+        let mut bits = vec![0; (offset + values.len()).div_ceil(8)];
+        for i in 0..values.len() {
+            if i % 5 != 1 {
+                let bit = offset + i;
+                bits[bit / 8] |= 1 << (bit % 8);
+            }
+        }
         let values = Input {
-            values: InputValues::F64(&[f64::NAN, f64::NAN, 2.0, 4.0, 8.0]),
-            validity: Some((&[0b11101], 0)),
+            values: InputValues::F64(&values),
+            validity: Some((&bits, offset)),
         };
         kernel
-            .aggregate(&[values, ints(&[0, 1, 1, 0, 1])], 5, &mut state)
+            .aggregate(&[values, ints(&keys)], keys.len(), &mut state)
             .unwrap();
     }
     assert_eq!(
         &state.rows().next().unwrap()[..4],
-        &[4, 20f64.to_bits(), 4, 0]
+        &[18, 90f64.to_bits(), 18, 0]
     );
+}
+
+#[test]
+fn finite_constant_float_comparisons_preserve_sql_order_in_both_operand_positions() {
+    let values = [
+        f64::from_bits(0xfff0_0000_0000_0001),
+        f64::NAN,
+        -0.0,
+        0.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        -f64::NAN,
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        0.5,
+        -0.5,
+        -f64::NAN, // Scalar tail of a NeonSimd projection.
+    ];
+    for cutoff in [0.0_f64, -0.0, -0.5, f64::INFINITY] {
+        let normalize = |v: f64| if v == 0.0 { 0.0 } else { v };
+        let mut ir = Builder::default();
+        let value = ir.input(0, Type::F64);
+        let literal = ir.constant(Type::F64, Some(cutoff.to_bits()));
+        let mut outputs = Vec::new();
+        let mut expected = Vec::new();
+        for swap in [false, true] {
+            for op in [B::Eq, B::Ne, B::Lt, B::Le, B::Gt, B::Ge, B::BitEq] {
+                let (a, b) = if swap {
+                    (literal, value)
+                } else {
+                    (value, literal)
+                };
+                outputs.push(ir.binary(op, a, b));
+                expected.push(values.map(|v| {
+                    let ord = if op == B::BitEq {
+                        v.total_cmp(&cutoff)
+                    } else {
+                        normalize(v).total_cmp(&normalize(cutoff))
+                    };
+                    let ord = if swap { ord.reverse() } else { ord };
+                    let yes = match op {
+                        B::Eq | B::BitEq => ord.is_eq(),
+                        B::Ne => ord.is_ne(),
+                        B::Lt => ord.is_lt(),
+                        B::Le => ord.is_le(),
+                        B::Gt => ord.is_gt(),
+                        B::Ge => ord.is_ge(),
+                        _ => unreachable!(),
+                    };
+                    0u64.wrapping_sub(u64::from(yes))
+                }));
+            }
+        }
+        let program = ir.finish(None, Sink::Project(outputs));
+        for mode in MODES {
+            let kernel = CompiledKernel::compile(&program, mode, false).unwrap();
+            let output = kernel.project(&[f64s(&values)], values.len()).unwrap();
+            assert_eq!(output.values, expected, "{mode:?}, cutoff {cutoff:?}");
+        }
+    }
+}
+
+#[test]
+fn unrolled_neon_sums_merge_all_loop_widths_and_non_null_counts() {
+    let mut ir = Builder::default();
+    let x = ir.input(0, Type::F64);
+    let y = ir.input(1, Type::F64);
+    let program = ir.finish(
+        None,
+        Sink::Aggregate {
+            keys: vec![],
+            aggregates: vec![
+                Aggregate {
+                    kind: A::Sum,
+                    value: x,
+                },
+                Aggregate {
+                    kind: A::Avg,
+                    value: y,
+                },
+            ],
+        },
+    );
+    let kernel = CompiledKernel::compile(&program, CodegenMode::default(), false).unwrap();
+    assert_eq!(kernel.stats().effective_mode, CodegenMode::NeonSimd);
+    let mut state = kernel.aggregate_table().unwrap();
+    let mut expected = [0.0, 0.0];
+    let mut count = 0;
+    for len in 0..=25 {
+        let xs: Vec<_> = (0..len).map(|i| i as f64 + 0.5).collect();
+        let ys: Vec<_> = (0..len).map(|i| i as f64 * -2.0).collect();
+        kernel
+            .aggregate(&[f64s(&xs), f64s(&ys)], len, &mut state)
+            .unwrap();
+        expected[0] += xs.iter().sum::<f64>();
+        expected[1] += ys.iter().sum::<f64>();
+        count += len as u64;
+        let row = state.rows().next().unwrap();
+        assert_eq!(
+            state.aggregate_state(row, 0),
+            (count, expected[0].to_bits())
+        );
+        assert_eq!(
+            state.aggregate_state(row, 1),
+            (count, expected[1].to_bits())
+        );
+    }
+}
+
+#[test]
+fn filtered_grouped_neon_spills_survive_a_rejected_first_lane() {
+    let mut ir = Builder::default();
+    let key = ir.input(0, Type::I64);
+    let select = ir.input(1, Type::Bool);
+    let base = ir.input(2, Type::F64);
+    let aggregates: Vec<_> = (0..48)
+        .map(|i| {
+            let c = ir.constant(Type::F64, Some((i as f64).to_bits()));
+            Aggregate {
+                kind: A::Sum,
+                value: ir.binary(B::Add, base, c),
+            }
+        })
+        .collect();
+    let program = ir.finish(
+        Some(select),
+        Sink::Aggregate {
+            keys: vec![key],
+            aggregates,
+        },
+    );
+    let kernel = CompiledKernel::compile(&program, CodegenMode::NeonSimd, false).unwrap();
+    assert!(kernel.stats().spill_slots > 0);
+    let keys = [3; 7];
+    let values = [-100., 0.5, 1.5, -100., -100., 2.5, 3.5];
+    let predicate = Input {
+        values: InputValues::Bool {
+            bytes: &[0b0110_0110],
+            offset: 0,
+        },
+        validity: None,
+    };
+    let mut table = kernel.aggregate_table().unwrap();
+    kernel
+        .aggregate(
+            &[ints(&keys), predicate, f64s(&values)],
+            keys.len(),
+            &mut table,
+        )
+        .unwrap();
+    let row = table.rows().next().unwrap();
+    for i in 0..48 {
+        assert_eq!(
+            table.aggregate_state(row, i),
+            (4, (8.0 + i as f64 * 4.0).to_bits())
+        );
+    }
+}
+
+#[test]
+fn stack_input_boundary_and_sparse_heap_fallback() {
+    for last in [15, 16] {
+        let mut ir = Builder::default();
+        let x = ir.input(0, Type::I64);
+        let y = ir.input(last, Type::I64);
+        let sum = ir.binary(B::Add, x, y);
+        let program = ir.finish(None, Sink::Project(vec![sum, y]));
+        for mode in MODES {
+            let kernel = CompiledKernel::compile(&program, mode, false).unwrap();
+            let mut inputs = vec![ints(&[]); last + 1];
+            inputs[0] = ints(&[0, 10, 20, 30, 40]);
+            inputs[last] = ints(&[1, 2, 3, 4, 5]);
+            let output = kernel.project(&inputs, 5).unwrap();
+            assert_eq!(
+                output.values,
+                [vec![1, 12, 23, 34, 45], vec![1, 2, 3, 4, 5]]
+            );
+        }
+    }
 }

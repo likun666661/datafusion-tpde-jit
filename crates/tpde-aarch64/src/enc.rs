@@ -35,6 +35,7 @@ pub(crate) const VAND: u32 = 0x4e201c00;
 pub(crate) const VOR: u32 = 0x4ea01c00;
 pub(crate) const VXOR: u32 = 0x6e201c00;
 pub(crate) const VBIC: u32 = 0x4e601c00;
+pub(crate) const VCGE_ZERO: u32 = 0x6ee08800;
 pub(crate) const VBSL: u32 = 0x6e601c00;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,9 @@ pub(crate) enum Cond {
     Eq = 0,
     Ne = 1,
     Hs = 2,
+    Mi = 4,
+    Vc = 7,
+    Ls = 9,
     Ge = 10,
     Lt = 11,
     Gt = 12,
@@ -129,7 +133,16 @@ impl Asm {
     }
 
     pub fn cmp_zero(&mut self, n: Reg) {
-        self.r2(0xf1000000, ZERO, n);
+        self.cmp_imm(n, 0);
+    }
+
+    pub fn cmp_imm(&mut self, n: Reg, amount: u32) {
+        assert!(amount < 4096);
+        self.r2(0xf1000000 | (amount << 10), ZERO, n);
+    }
+
+    pub fn fcmp(&mut self, n: Reg, m: Reg) {
+        self.r3(0x1e602000, 0, n, m);
     }
 
     pub fn mask(&mut self, d: Reg, cond: Cond) {
@@ -143,6 +156,10 @@ impl Asm {
             Bank::Q => unreachable!(),
         };
         self.r3(op | (cond as u32) << 12, d, yes, no);
+    }
+
+    pub fn select_invert(&mut self, d: Reg, yes: Reg, no: Reg, cond: Cond) {
+        self.r3(0xda800000 | (cond as u32) << 12, d, yes, no);
     }
 
     pub fn move_value(&mut self, bank: Bank, d: Reg, n: Reg) {
@@ -179,6 +196,19 @@ impl Asm {
 
     pub fn insert_lane(&mut self, d: Reg, n: Reg, lane: u32) {
         self.r2(0x4e081c00 | (lane << 20), d, n);
+    }
+
+    pub fn dup_d(&mut self, d: Reg, n: Reg, lane: u32) {
+        self.r2(0x5e080400 | (lane << 20), d, n);
+    }
+
+    pub fn lsl(&mut self, d: Reg, n: Reg, shift: u8) {
+        assert!((1..64).contains(&shift));
+        self.r2(
+            0xd3400000 | (u32::from(64 - shift) << 16) | (u32::from(63 - shift) << 10),
+            d,
+            n,
+        );
     }
 
     pub fn load(&mut self, bank: Bank, d: Reg, n: Reg, offset: usize) {
@@ -221,7 +251,9 @@ impl Asm {
             (Bank::X, false) => 0xf8207800,
             (Bank::D, true) => 0xfc607800,
             (Bank::D, false) => 0xfc207800,
-            (Bank::Q, _) => unreachable!(),
+            // The vector index is a byte offset, while X and D use a row index.
+            (Bank::Q, true) => 0x3ce06800,
+            (Bank::Q, false) => 0x3ca06800,
         };
         self.r3(op, d, n, index);
     }
@@ -383,5 +415,111 @@ mod tests {
         let missing = invalid.label();
         invalid.b(missing);
         assert!(invalid.finish().is_err());
+    }
+
+    #[test]
+    fn fast_path_encodings_match_a64_assembler_words() {
+        let mut a = Asm::default();
+        let target = a.label();
+        a.fcmp(5, 6);
+        a.b_cond(Cond::Vc, target);
+        a.r2(VCGE_ZERO, 4, 5);
+        a.bind(target);
+        a.dup_d(4, 5, 1);
+        a.indexed(true, Bank::Q, 4, 5, 6);
+        a.indexed(false, Bank::Q, 4, 5, 6);
+        a.select_invert(4, 5, 6, Cond::Vc);
+        a.lsl(4, 5, 3);
+        assert_eq!(
+            a.finish().unwrap(),
+            [
+                0x1e6620a0, 0x54000047, 0x6ee088a4, 0x5e1804a4, 0x3ce668a4, 0x3ca668a4, 0xda8670a4,
+                0xd37df0a4,
+            ]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod native_tests {
+    use super::*;
+    use crate::mem::Executable;
+
+    const RET: u32 = 0xd65f03c0;
+
+    #[test]
+    fn fcmp_and_b_vc_test_ordered_flags_on_hardware() {
+        let mut a = Asm::default();
+        let ordered = a.label();
+        a.fcmp(0, 1);
+        a.b_cond(Cond::Vc, ordered);
+        a.imm(0, 2);
+        a.word(RET);
+        a.bind(ordered);
+        a.mask(0, Cond::Eq);
+        a.word(RET);
+        let code = Executable::new(&a.finish().unwrap()).unwrap();
+        let cmp: unsafe extern "C" fn(f64, f64) -> u64 =
+            unsafe { std::mem::transmute(code.entry()) };
+        for (x, y, mask) in [
+            (-0.0, 0.0, u64::MAX),
+            (1.0, 2.0, 0),
+            (f64::NAN, 3.0, 2),
+            (-f64::NAN, 3.0, 2),
+            (3.0, -f64::NAN, 2),
+        ] {
+            assert_eq!(unsafe { cmp(x, y) }, mask);
+        }
+    }
+
+    #[test]
+    fn neon_fp_comparisons_and_vsub_execute_with_exact_lane_masks() {
+        let mut a = Asm::default();
+        a.load(Bank::Q, 0, 0, 0);
+        a.load(Bank::Q, 1, 1, 0);
+        a.r3(VXOR, 3, 3, 3);
+        for (i, op) in [VFCEQ, VFCGT, VFCGE].into_iter().enumerate() {
+            a.r3(op, 2, 0, 1);
+            a.store(Bank::Q, 2, 2, i * 32);
+            a.r3(VSUB, 2, 3, 2);
+            a.store(Bank::Q, 2, 2, i * 32 + 16);
+        }
+        a.word(RET);
+        let code = Executable::new(&a.finish().unwrap()).unwrap();
+        let compare: unsafe extern "C" fn(*const f64, *const f64, *mut [[u64; 2]; 6]) =
+            unsafe { std::mem::transmute(code.entry()) };
+        for (lhs, rhs, expected) in [
+            ([-0.0, 2.0], [0.0, 1.0], [[1, 0], [0, 1], [1, 1]]),
+            ([f64::NAN, -f64::NAN], [1.0, -1.0], [[0, 0]; 3]),
+            ([1.0, -1.0], [-f64::NAN, f64::NAN], [[0, 0]; 3]),
+        ] {
+            let mut result = [[42; 2]; 6];
+            unsafe { compare(lhs.as_ptr(), rhs.as_ptr(), &mut result) };
+            for (i, lanes) in expected.into_iter().enumerate() {
+                assert_eq!(result[i * 2], lanes.map(|x| 0u64.wrapping_sub(x)));
+                assert_eq!(result[i * 2 + 1], lanes);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_q_load_store_and_scalar_dup_preserve_lane_bits() {
+        let mut a = Asm::default();
+        a.lsl(2, 2, 3);
+        a.lsl(3, 3, 3);
+        a.indexed(true, Bank::Q, 5, 0, 2);
+        a.indexed(false, Bank::Q, 5, 1, 3);
+        a.dup_d(4, 5, 1);
+        a.store(Bank::D, 4, 1, 0);
+        a.word(RET);
+        let code = Executable::new(&a.finish().unwrap()).unwrap();
+        let copy: unsafe extern "C" fn(*const u64, *mut u64, usize, usize) =
+            unsafe { std::mem::transmute(code.entry()) };
+        for nan in [f64::NAN, -f64::NAN] {
+            let values = [7, (-0.0f64).to_bits(), nan.to_bits(), 9];
+            let mut out = [42; 6];
+            unsafe { copy(values.as_ptr(), out.as_mut_ptr(), 1, 3) };
+            assert_eq!(out, [values[2], 42, 42, values[1], values[2], 42]);
+        }
     }
 }

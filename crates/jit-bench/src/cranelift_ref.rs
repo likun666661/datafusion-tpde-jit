@@ -8,7 +8,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use std::mem::{offset_of, size_of};
 use tpde_aarch64::CompiledKernel;
-use tpde_aarch64::abi::{Args, DIRECT_SIZE, HASH_MULTIPLIER, RawInput, RawOutput};
+use tpde_aarch64::abi::{Args, DIRECT_SIZE, HASH_MULTIPLIER, RESIZE_FLAG, RawInput, RawOutput};
 use tpde_aarch64::ir::{Aggregate, AggregateKind, Binary, Node, Op, Program, Sink, Type};
 
 use crate::Result;
@@ -102,6 +102,8 @@ fn emit(
     let state = load(&mut b, I, args, offset_of!(Args, state));
     let mask = load(&mut b, I, args, offset_of!(Args, mask));
     let shift = load(&mut b, I, args, offset_of!(Args, shift));
+    let start = load(&mut b, I, args, offset_of!(Args, start));
+    let max_inserts = load(&mut b, I, args, offset_of!(Args, max_inserts));
     let zero = b.ins().iconst(I, 0);
     let one = b.ins().iconst(I, 1);
     let produced = b.declare_var(I);
@@ -126,7 +128,7 @@ fn emit(
     } else {
         Vec::new()
     };
-    b.ins().jump(head, &[BlockArg::Value(zero)]);
+    b.ins().jump(head, &[BlockArg::Value(start)]);
     b.switch_to_block(head);
     let row = b.block_params(head)[0];
     let remaining = b.ins().icmp(IntCC::UnsignedLessThan, row, len);
@@ -195,6 +197,7 @@ fn emit(
                 state,
                 mask,
                 shift,
+                max_inserts,
                 stride: (4 + aggregates.len() * 2).next_power_of_two() * 8,
             };
             let slot = e.group_slot(keys, layout, produced);
@@ -232,6 +235,7 @@ struct GroupLayout {
     state: Value,
     mask: Value,
     shift: Value,
+    max_inserts: Value,
     stride: usize,
 }
 
@@ -627,6 +631,17 @@ impl Emitter<'_> {
         self.b.ins().jump(probe, &[BlockArg::Value(index)]);
         self.b.switch_to_block(insert);
         let count = self.b.use_var(produced);
+        let room = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, count, l.max_inserts);
+        let commit = self.b.create_block();
+        let resize = self.b.create_block();
+        self.b.ins().brif(room, commit, &[], resize, &[]);
+        self.b.switch_to_block(resize);
+        let resume = self.b.ins().bor_imm_s(self.row, RESIZE_FLAG as i64);
+        self.b.ins().return_(&[resume]);
+        self.b.switch_to_block(commit);
         let count = self.b.ins().iadd_imm_s(count, 1);
         self.b.def_var(produced, count);
         self.b.ins().jump(init, &[BlockArg::Value(slot)]);

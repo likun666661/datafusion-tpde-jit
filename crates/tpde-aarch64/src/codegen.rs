@@ -4,14 +4,15 @@ use crate::analysis::Analysis;
 use crate::enc::*;
 use crate::ir::{Aggregate, AggregateKind, Binary, Node, Op, Program, Sink, Type, Value};
 use crate::mem::Executable;
-use crate::regalloc::Allocator;
+use crate::regalloc::{Allocator, GPRS, VREGS};
 use std::fmt;
+use std::mem::{offset_of, size_of};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CodegenMode {
     Branchy,
-    #[default]
     Branchless,
+    #[default]
     NeonSimd,
 }
 
@@ -45,6 +46,7 @@ pub struct KernelOutput {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct RawInput {
     pub values: *const u8,
     pub validity: *const u8,
@@ -53,12 +55,14 @@ pub struct RawInput {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct RawOutput {
     pub values: *mut u64,
     pub validity: *mut u8,
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct Args {
     pub inputs: *const RawInput,
     pub outputs: *const RawOutput,
@@ -66,16 +70,27 @@ pub struct Args {
     pub state: *mut u64,
     pub mask: usize,
     pub shift: usize,
-    pub compact: usize,
+    pub start: usize,
+    pub max_inserts: usize,
 }
 
 pub const HASH_MULTIPLIER: u64 = 0x9e3779b97f4a7c15;
 pub const DIRECT_SIZE: usize = 16;
+/// Grouped kernels return this bit with the first row that still needs processing.
+pub const RESIZE_FLAG: usize = 1 << (usize::BITS - 1);
+const STACK_INPUTS: usize = 16;
 const ROW: Reg = 8;
 const LEN: Reg = 7;
 const CURSOR: Reg = 3;
 const SELECTED: Reg = 3;
 const SLOT: Reg = 2;
+const TABLE: Reg = 23;
+const INSERTS: Reg = 24;
+const HASH_MASK: Reg = 25;
+const HASH_SHIFT: Reg = 26;
+const HASH_FACTOR: Reg = 27;
+// The Args pointer is dead after loading the loop parameters.
+const INSERT_LIMIT: Reg = 0;
 
 pub struct CompiledKernel {
     _code: Option<Executable>,
@@ -85,7 +100,6 @@ pub struct CompiledKernel {
     input_nulls: bool,
     outputs: Vec<bool>,
     layout: Option<TableLayout>,
-    compact_inputs: Option<[usize; 2]>,
 }
 
 pub type CompiledExprKernel = CompiledKernel;
@@ -118,17 +132,8 @@ impl CompiledKernel {
             mode
         };
         let analysis = Analysis::new(program, input_nulls, effective_mode == CodegenMode::Branchy);
-        let layout = Self::layout(program)?;
-        let compact_inputs = (effective_mode != CodegenMode::Branchy)
-            .then(|| compact_inputs(program))
-            .flatten();
-        let (words, spill_slots) = emit(
-            program,
-            &analysis,
-            effective_mode,
-            layout.as_ref(),
-            compact_inputs.is_some(),
-        )?;
+        let layout = Self::layout(program, &analysis, true, !input_nulls)?;
+        let (words, spill_slots) = emit(program, &analysis, effective_mode, layout.as_ref())?;
         let stats = CompileStats {
             ir_ops: program.expression_ops(),
             code_bytes: words.len() * 4,
@@ -142,9 +147,7 @@ impl CompiledKernel {
                 code.entry(),
             )
         };
-        let mut kernel = Self::with_entry(program, input_nulls, entry, Some(code), stats)?;
-        kernel.compact_inputs = compact_inputs;
-        Ok(kernel)
+        Self::with_entry(program, input_nulls, entry, Some(code), stats, layout)
     }
 
     /// Bind an independently generated kernel to the same checked buffer interface.
@@ -153,6 +156,8 @@ impl CompiledKernel {
     /// The caller retains the executable mapping through every use of the returned
     /// kernel. The function must follow the row-kernel ABI and uphold its bounds,
     /// aliasing and concurrency guarantees for any valid call on this program.
+    /// A grouped entry must respect `start` and `max_inserts`, use the general slot
+    /// layout, and return either the number of hash inserts or `RESIZE_FLAG | row`.
     pub unsafe fn from_external_entry(
         program: &Program,
         input_nulls: bool,
@@ -166,14 +171,28 @@ impl CompiledKernel {
             requested_mode: CodegenMode::Branchless,
             effective_mode: CodegenMode::Branchless,
         };
-        Self::with_entry(program, input_nulls, entry, None, stats)
+        let analysis = Analysis::new(program, input_nulls, false);
+        let layout = Self::layout(program, &analysis, false, false)?;
+        Self::with_entry(program, input_nulls, entry, None, stats, layout)
     }
 
-    fn layout(program: &Program) -> Result<Option<TableLayout>, Error> {
+    fn layout(
+        program: &Program,
+        analysis: &Analysis,
+        native: bool,
+        allow_shared: bool,
+    ) -> Result<Option<TableLayout>, Error> {
         match program.sink() {
             Sink::Project(_) => Ok(None),
             Sink::Aggregate { keys, aggregates } => {
-                TableLayout::new(program, keys, aggregates).map(Some)
+                let single_key = native && keys.len() == 1 && !analysis.nullable[keys[0]];
+                let shared = allow_shared
+                    && !keys.is_empty()
+                    && keys
+                        .iter()
+                        .chain(aggregates.iter().map(|a| &a.value))
+                        .all(|&v| !analysis.nullable[v]);
+                TableLayout::new(program, keys, aggregates, shared, single_key).map(Some)
             }
         }
     }
@@ -184,6 +203,7 @@ impl CompiledKernel {
         entry: unsafe extern "C" fn(*const Args) -> usize,
         code: Option<Executable>,
         stats: CompileStats,
+        layout: Option<TableLayout>,
     ) -> Result<Self, Error> {
         let analysis = Analysis::new(program, input_nulls, false);
         let mut inputs = Vec::new();
@@ -209,7 +229,6 @@ impl CompiledKernel {
             Sink::Project(v) => v.iter().map(|&v| analysis.nullable[v]).collect(),
             Sink::Aggregate { .. } => Vec::new(),
         };
-        let layout = Self::layout(program)?;
         Ok(Self {
             _code: code,
             entry,
@@ -218,7 +237,6 @@ impl CompiledKernel {
             input_nulls,
             outputs,
             layout,
-            compact_inputs: None,
         })
     }
 
@@ -232,32 +250,47 @@ impl CompiledKernel {
                 "projection requested from an aggregate kernel".into(),
             ));
         }
-        let mut values: Vec<_> = self.outputs.iter().map(|_| vec![0; len]).collect();
+        let mut values: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|_| Vec::<u64>::with_capacity(len))
+            .collect();
         let mut validity: Vec<_> = self
             .outputs
             .iter()
             .map(|&valid| valid.then(|| vec![0; len.div_ceil(8)]))
             .collect();
-        let output: Vec<_> = values
-            .iter_mut()
-            .zip(&mut validity)
-            .map(|(v, b)| RawOutput {
+        let empty = RawOutput {
+            values: std::ptr::null_mut(),
+            validity: std::ptr::null_mut(),
+        };
+        let mut stack = [empty; 2];
+        let mut heap;
+        let output = if values.len() <= stack.len() {
+            &mut stack[..values.len()]
+        } else {
+            heap = vec![empty; values.len()];
+            &mut heap
+        };
+        for ((v, b), raw) in values.iter_mut().zip(&mut validity).zip(output.iter_mut()) {
+            *raw = RawOutput {
                 values: v.as_mut_ptr(),
                 validity: b.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-            })
-            .collect();
-        let args = Args {
-            inputs: std::ptr::null(),
-            outputs: output.as_ptr(),
-            len,
-            state: std::ptr::null_mut(),
-            mask: 0,
-            shift: 0,
-            compact: 0,
-        };
-        let len = self.call(inputs, args)?;
+            };
+        }
+        let out_len = self.call(inputs, len, |raw| {
+            Ok(self.invoke(&Args {
+                inputs: raw.as_ptr(),
+                outputs: output.as_ptr(),
+                len,
+                ..Args::default()
+            }))
+        })?;
+        assert!(out_len <= len, "projection returned too many rows");
+        let len = out_len;
         for v in &mut values {
-            v.truncate(len);
+            // The kernel initialized the prefix it reported through the output pointer.
+            unsafe { v.set_len(len) };
         }
         for bits in validity.iter_mut().flatten() {
             bits.truncate(len.div_ceil(8));
@@ -279,7 +312,7 @@ impl CompiledKernel {
             .layout
             .clone()
             .ok_or_else(|| Error("kernel has no aggregate state".into()))?;
-        Ok(AggregateTable::new(layout))
+        AggregateTable::new(layout)
     }
 
     pub fn aggregate(
@@ -288,46 +321,53 @@ impl CompiledKernel {
         len: usize,
         table: &mut AggregateTable,
     ) -> Result<(), Error> {
-        if self.layout.as_ref() != Some(&table.layout) {
-            return Err(Error(
-                "aggregate table layout differs from the compiled kernel".into(),
-            ));
+        let layout = self
+            .layout
+            .as_ref()
+            .ok_or_else(|| Error("kernel has no aggregate state".into()))?;
+        if len >= RESIZE_FLAG {
+            return Err(Error("batch length exceeds the kernel limit".into()));
         }
-        let compact = self.compact_inputs.is_some_and(|keys| {
-            keys.into_iter().all(|key| {
-                if let Some(Input {
-                    values: InputValues::I64(values),
-                    validity: None,
-                }) = inputs.get(key)
-                {
-                    values
-                        .get(..len)
-                        .is_some_and(|v| v.iter().all(|&key| (key as u64) < 4))
-                } else {
-                    false
+        self.call(inputs, len, |raw| {
+            table.adapt_layout(layout)?;
+            let grouped = layout.keys != 0;
+            let mut args = Args {
+                inputs: raw.as_ptr(),
+                len,
+                ..Args::default()
+            };
+            loop {
+                args.state = table.words.as_mut_ptr();
+                if grouped {
+                    args.mask = table.capacity - 1;
+                    args.shift = table.shift() as usize;
+                    args.max_inserts = table.insert_limit().saturating_sub(table.hash_count);
                 }
-            })
-        });
-        if !compact {
-            table.reserve(len)?;
-        }
-        let grouped = table.layout.keys != 0;
-        let args = Args {
-            inputs: std::ptr::null(),
-            outputs: std::ptr::null(),
-            len,
-            state: table.words.as_mut_ptr(),
-            mask: if grouped { table.capacity - 1 } else { 0 },
-            shift: if grouped { table.shift() as usize } else { 0 },
-            compact: usize::from(compact),
-        };
-        table.hash_count += self.call(inputs, args)?;
-        Ok(())
+                let result = self.invoke(&args);
+                if result & RESIZE_FLAG == 0 {
+                    table.hash_count += result;
+                    return Ok(());
+                }
+                // The insertion that reached the limit has not modified its slot.
+                table.hash_count += args.max_inserts;
+                args.start = result & !RESIZE_FLAG;
+                table.grow()?;
+            }
+        })
     }
 
-    fn call(&self, inputs: &[Input<'_>], mut args: Args) -> Result<usize, Error> {
+    fn invoke(&self, args: &Args) -> usize {
+        // The caller supplied checked buffers that remain live through this leaf call.
+        unsafe { (self.entry)(args) }
+    }
+
+    fn call<T>(
+        &self,
+        inputs: &[Input<'_>],
+        len: usize,
+        run: impl FnOnce(&[RawInput]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         static ALL_VALID: [u8; 1024] = [255; 1024];
-        let len = args.len;
         let dummy = RawInput {
             values: std::ptr::null(),
             validity: std::ptr::null(),
@@ -348,10 +388,16 @@ impl CompiledKernel {
         } else {
             owned_valid.as_ptr()
         };
-        let mut raw = Vec::with_capacity(self.inputs.len());
-        for (index, ty) in self.inputs.iter().enumerate() {
+        let mut stack = [dummy; STACK_INPUTS];
+        let mut heap;
+        let raw = if self.inputs.len() <= STACK_INPUTS {
+            &mut stack[..self.inputs.len()]
+        } else {
+            heap = vec![dummy; self.inputs.len()];
+            &mut heap
+        };
+        for (index, (slot, ty)) in raw.iter_mut().zip(&self.inputs).enumerate() {
             let Some(ty) = ty else {
-                raw.push(RawInput { ..dummy });
                 continue;
             };
             let input = inputs
@@ -374,17 +420,14 @@ impl CompiledKernel {
                 }
                 _ => return Err(Error(format!("invalid validity buffer at input {index}"))),
             };
-            raw.push(RawInput {
+            *slot = RawInput {
                 values,
                 validity,
                 value_offset,
                 null_offset,
-            });
+            };
         }
-        args.inputs = raw.as_ptr();
-        // The generated code is a leaf with the C ABI. All referenced buffers and the
-        // executable mapping stay alive through the call. Bounds were checked above.
-        Ok(unsafe { (self.entry)(&args) })
+        run(raw)
     }
 }
 
@@ -399,10 +442,19 @@ struct TableLayout {
     keys: usize,
     stride: usize,
     values: Vec<(AggregateKind, Type)>,
+    shared: bool,
+    single_key: bool,
+    value_words: Vec<Option<usize>>,
 }
 
 impl TableLayout {
-    fn new(program: &Program, keys: &[Value], aggregates: &[Aggregate]) -> Result<Self, Error> {
+    fn new(
+        program: &Program,
+        keys: &[Value],
+        aggregates: &[Aggregate],
+        shared: bool,
+        single_key: bool,
+    ) -> Result<Self, Error> {
         if keys.len() > 2 || keys.iter().any(|&v| program.nodes()[v].ty != Type::I64) {
             return Err(Error("aggregate supports at most two i64 keys".into()));
         }
@@ -430,12 +482,34 @@ impl TableLayout {
                 return Err(Error("global aggregate register budget exceeded".into()));
             }
         }
-        let width = if keys.is_empty() { 0 } else { 4 };
-        let words = width + values.len() * 2;
+        let mut words = if shared {
+            1 + keys.len()
+        } else if keys.is_empty() {
+            0
+        } else {
+            4
+        };
+        let value_words = values
+            .iter()
+            .map(|&(kind, _)| {
+                if !shared {
+                    words += 2;
+                    Some(words - 1)
+                } else if kind == AggregateKind::Count {
+                    None
+                } else {
+                    words += 1;
+                    Some(words - 1)
+                }
+            })
+            .collect();
         Ok(Self {
             keys: keys.len(),
             stride: words.max(1).next_power_of_two(),
             values,
+            shared,
+            single_key,
+            value_words,
         })
     }
 
@@ -451,91 +525,200 @@ impl TableLayout {
         if self.keys == 2 { DIRECT_SIZE } else { 0 }
     }
 
-    fn state_offset(&self, i: usize) -> usize {
-        (if self.keys == 0 { 0 } else { 32 }) + i * 16
+    fn count_word(&self, i: usize) -> usize {
+        if self.shared {
+            0
+        } else {
+            self.value_words[i].unwrap() - 1
+        }
+    }
+
+    fn state(&self, slot: &[u64], i: usize) -> (u64, u64) {
+        (
+            slot[self.count_word(i)],
+            self.value_words[i].map_or(0, |word| slot[word]),
+        )
+    }
+
+    fn key_validity(&self, slot: &[u64]) -> u64 {
+        if self.shared || self.single_key {
+            (1 << self.keys) - 1
+        } else {
+            slot[3]
+        }
+    }
+
+    fn hash(&self, a: u64, b: u64, validity: u64) -> u64 {
+        if self.single_key {
+            return a.wrapping_mul(HASH_MULTIPLIER);
+        }
+        let mixed = a ^ b.wrapping_mul(HASH_MULTIPLIER);
+        (if self.shared { mixed } else { mixed ^ validity }).wrapping_mul(HASH_MULTIPLIER)
     }
 }
 
-/// A partition-local accumulator. Grouped state grows at the batch boundary to bound native probes.
+/// A partition-local accumulator. Hash state grows when a new group reaches the load limit.
 pub struct AggregateTable {
     layout: TableLayout,
-    words: Vec<u64>,
+    words: TableWords,
     capacity: usize,
     hash_count: usize,
 }
 
 impl AggregateTable {
-    fn new(layout: TableLayout) -> Self {
+    fn new(layout: TableLayout) -> Result<Self, Error> {
         let capacity = if layout.keys == 0 { 1 } else { 16 };
-        let words = vec![0; (capacity + layout.direct()) * layout.stride];
-        Self {
+        let words = TableWords::zeroed((capacity + layout.direct()) * layout.stride)?;
+        Ok(Self {
             layout,
             words,
             capacity,
             hash_count: 0,
-        }
+        })
     }
 
+    /// Iterate the occupied slots in the table's physical layout.
     pub fn rows(&self) -> impl Iterator<Item = &[u64]> {
         self.words
+            .as_slice()
             .chunks_exact(self.layout.stride)
             .filter(|slot| self.layout.keys == 0 || slot[0] != 0)
+    }
+
+    /// Decode a grouping key from a slot returned by `rows`.
+    pub fn key(&self, slot: &[u64], key: usize) -> Option<i64> {
+        assert!(key < self.layout.keys);
+        (self.layout.key_validity(slot) & (1 << key) != 0).then_some(slot[key + 1] as i64)
+    }
+
+    /// Decode the count and raw accumulator bits for an aggregate in a slot.
+    pub fn aggregate_state(&self, slot: &[u64], aggregate: usize) -> (u64, u64) {
+        self.layout.state(slot, aggregate)
     }
 
     fn shift(&self) -> u32 {
         64 - self.capacity.trailing_zeros()
     }
 
-    fn reserve(&mut self, len: usize) -> Result<(), Error> {
-        if self.layout.keys == 0 {
+    fn insert_limit(&self) -> usize {
+        let limit = self.capacity / 4 * 3;
+        if self.layout.shared && self.layout.keys == 1 {
+            // 75% of 131,072 is 98,304. Allow one more thirty-second of the
+            // compact table so the 100,000-key workload fits in 4 MiB.
+            limit + self.capacity / 32
+        } else {
+            limit
+        }
+    }
+
+    fn adapt_layout(&mut self, layout: &TableLayout) -> Result<(), Error> {
+        if &self.layout == layout {
             return Ok(());
         }
-        let needed = self
-            .hash_count
-            .checked_add(len)
-            .and_then(|n| n.checked_mul(20))
-            .ok_or_else(|| Error("group table size overflow".into()))?
-            .div_ceil(13);
-        if needed <= self.capacity {
+        if !layout.shared
+            && (!layout.single_key || self.layout.single_key)
+            && self.layout.keys == layout.keys
+            && self.layout.values == layout.values
+        {
+            let words = self.rebuild(layout, self.capacity)?;
+            self.words = words;
+            self.layout = layout.clone();
             return Ok(());
         }
-        let capacity = needed
-            .checked_next_power_of_two()
+        Err(Error(
+            "aggregate table layout differs from the compiled kernel".into(),
+        ))
+    }
+
+    fn grow(&mut self) -> Result<(), Error> {
+        let capacity = self
+            .capacity
+            .checked_mul(2)
             .ok_or_else(|| Error("group table capacity overflow".into()))?;
-        let stride = self.layout.stride;
-        let direct = self.layout.direct();
+        self.words = self.rebuild(&self.layout, capacity)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
+    fn rebuild(&self, layout: &TableLayout, capacity: usize) -> Result<TableWords, Error> {
+        let stride = layout.stride;
+        let direct = layout.direct();
         let size = capacity
             .checked_add(direct)
             .and_then(|n| n.checked_mul(stride))
             .ok_or_else(|| Error("group table size overflow".into()))?;
-        let mut new = Vec::new();
-        new.try_reserve_exact(size)
-            .map_err(|e| Error(format!("group table: {e}")))?;
-        new.resize(size, 0);
-        new[..direct * stride].copy_from_slice(&self.words[..direct * stride]);
-        for slot in self.words[direct * stride..]
-            .chunks_exact(stride)
-            .filter(|s| s[0] != 0)
+        let mut storage = TableWords::zeroed(size)?;
+        let new = &mut storage.words[storage.start..];
+        let same_layout = layout == &self.layout;
+        for (index, slot) in self
+            .words
+            .as_slice()
+            .chunks_exact(self.layout.stride)
+            .enumerate()
         {
-            let mut index =
-                (hash(slot[1], slot[2], slot[3]) >> (64 - capacity.trailing_zeros())) as usize;
-            loop {
-                let offset = (index + direct) * stride;
-                if new[offset] == 0 {
-                    new[offset..offset + stride].copy_from_slice(slot);
-                    break;
+            if slot[0] == 0 {
+                continue;
+            }
+            let validity = self.layout.key_validity(slot);
+            let a = slot[1];
+            let b = if self.layout.keys == 2 { slot[2] } else { 0 };
+            let offset = if index < direct {
+                index * stride
+            } else {
+                let hash = layout.hash(a, b, validity);
+                let mut index = (hash >> (64 - capacity.trailing_zeros())) as usize;
+                loop {
+                    let offset = (index + direct) * stride;
+                    if new[offset] == 0 {
+                        break offset;
+                    }
+                    index = (index + 1) & (capacity - 1);
                 }
-                index = (index + 1) & (capacity - 1);
+            };
+            let target = &mut new[offset..offset + stride];
+            if same_layout {
+                target.copy_from_slice(slot);
+            } else {
+                target[..4].copy_from_slice(&[1, a, b, validity]);
+                for i in 0..layout.values.len() {
+                    let (count, value) = self.layout.state(slot, i);
+                    target[layout.count_word(i)] = count;
+                    target[layout.value_words[i].unwrap()] = value;
+                }
             }
         }
-        self.words = new;
-        self.capacity = capacity;
-        Ok(())
+        Ok(storage)
     }
 }
 
-fn hash(a: u64, b: u64, valid: u64) -> u64 {
-    (a ^ b.wrapping_mul(HASH_MULTIPLIER) ^ valid).wrapping_mul(HASH_MULTIPLIER)
+/// Pad the allocation so a 32- or 64-byte slot fits within an Apple Silicon cache line.
+struct TableWords {
+    words: Vec<u64>,
+    start: usize,
+}
+
+impl TableWords {
+    fn zeroed(size: usize) -> Result<Self, Error> {
+        const ALIGNMENT: usize = 128;
+        let capacity = size
+            .checked_add(ALIGNMENT / size_of::<u64>() - 1)
+            .ok_or_else(|| Error("group table size overflow".into()))?;
+        let mut words = Vec::<u64>::new();
+        words
+            .try_reserve_exact(capacity)
+            .map_err(|e| Error(format!("group table: {e}")))?;
+        let start = words.as_ptr().align_offset(ALIGNMENT);
+        words.resize(start + size, 0);
+        Ok(Self { words, start })
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        &self.words[self.start..]
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u64 {
+        self.words[self.start..].as_mut_ptr()
+    }
 }
 
 struct Emitter<'a> {
@@ -545,19 +728,10 @@ struct Emitter<'a> {
     analysis: &'a Analysis,
     mode: CodegenMode,
     simd: bool,
-}
-
-fn compact_inputs(program: &Program) -> Option<[usize; 2]> {
-    let Sink::Aggregate { keys, .. } = program.sink() else {
-        return None;
-    };
-    let &[a, b] = keys.as_slice() else {
-        return None;
-    };
-    match (program.nodes()[a].op, program.nodes()[b].op) {
-        (Op::Input(a), Op::Input(b)) => Some([a, b]),
-        _ => None,
-    }
+    layout: Option<&'a TableLayout>,
+    globals: &'a [GlobalRegisters],
+    resize: Option<Label>,
+    invariants: LoopInvariants,
 }
 
 fn emit(
@@ -565,7 +739,6 @@ fn emit(
     analysis: &Analysis,
     mode: CodegenMode,
     layout: Option<&TableLayout>,
-    compact: bool,
 ) -> Result<(Vec<u32>, usize), Error> {
     let globals = layout
         .filter(|l| l.keys == 0)
@@ -583,50 +756,61 @@ fn emit(
             }
         }
     }
-    if layout.is_some_and(|l| l.keys != 0) {
-        reserved_x |= ((1 << 8) - 1) << 19;
+    let grouped = layout.is_some_and(|l| l.keys != 0);
+    if let Some(l) = layout.filter(|l| l.keys != 0) {
+        reserved_x |= (1 << 19) | (0b111111 << 22);
+        if !l.single_key {
+            reserved_x |= 1 << 20;
+        }
+        if !l.shared && !l.single_key {
+            reserved_x |= 1 << 21;
+        }
     }
-    let simd = mode == CodegenMode::NeonSimd;
+    let mut asm = Asm::default();
+    let resize = grouped.then(|| asm.label());
     let mut emitter = Emitter {
-        asm: Asm::default(),
-        regs: Allocator::new(program, analysis, simd, reserved_x, reserved_v),
+        asm,
+        regs: Allocator::new(program, analysis, false, reserved_x, reserved_v),
         program,
         analysis,
         mode,
-        simd,
+        simd: false,
+        layout,
+        globals: &globals,
+        resize,
+        invariants: LoopInvariants::default(),
     };
-    emitter.asm.load(Bank::X, 1, 0, 0);
-    emitter.asm.load(Bank::X, LEN, 0, 16);
-    emitter.asm.mov(ROW, ZERO);
-    emitter.asm.mov(CURSOR, ZERO);
+    emitter.asm.load(Bank::X, 1, 0, offset_of!(Args, inputs));
+    emitter.asm.load(Bank::X, LEN, 0, offset_of!(Args, len));
+    emitter.asm.load(Bank::X, ROW, 0, offset_of!(Args, start));
     match layout {
-        None => emitter.asm.load(Bank::X, 2, 0, 8),
-        Some(l) if l.keys == 0 => emitter.global_state(l, &globals, true),
+        None => {
+            emitter.asm.mov(CURSOR, ZERO);
+            emitter
+                .asm
+                .load(Bank::X, SLOT, 0, offset_of!(Args, outputs));
+        }
+        Some(l) if l.keys == 0 => {
+            emitter.asm.load(Bank::X, SLOT, 0, offset_of!(Args, state));
+            emitter.global_state(l, true);
+        }
         Some(_) => {
-            emitter.asm.mov(24, ZERO);
-            emitter.asm.load(Bank::X, 25, 0, 32);
-            emitter.asm.load(Bank::X, 26, 0, 40);
+            emitter.asm.load(Bank::X, TABLE, 0, offset_of!(Args, state));
+            emitter.asm.mov(INSERTS, ZERO);
+            emitter
+                .asm
+                .load(Bank::X, HASH_MASK, 0, offset_of!(Args, mask));
+            emitter
+                .asm
+                .load(Bank::X, HASH_SHIFT, 0, offset_of!(Args, shift));
+            emitter.asm.imm(HASH_FACTOR, HASH_MULTIPLIER);
+            emitter
+                .asm
+                .load(Bank::X, INSERT_LIMIT, 0, offset_of!(Args, max_inserts));
         }
     }
     let mut used = RegisterUsage::default();
-    let direct_end = if compact {
-        let general = emitter.asm.label();
-        let done = emitter.asm.label();
-        emitter
-            .asm
-            .load(Bank::X, 4, 0, std::mem::offset_of!(Args, compact));
-        emitter.asm.cbz(4, general);
-        emitter.loops(layout, &globals, (reserved_x, reserved_v), true, &mut used);
-        emitter.asm.b(done);
-        emitter.asm.bind(general);
-        Some(done)
-    } else {
-        None
-    };
-    emitter.loops(layout, &globals, (reserved_x, reserved_v), false, &mut used);
-    if let Some(done) = direct_end {
-        emitter.asm.bind(done);
-    }
+    emitter.loops([reserved_x, reserved_v], &mut used);
     let RegisterUsage {
         x: touched_x,
         v: touched_v,
@@ -635,10 +819,18 @@ fn emit(
     match layout {
         None => emitter.asm.mov(0, CURSOR),
         Some(l) if l.keys == 0 => {
-            emitter.global_state(l, &globals, false);
+            emitter.global_state(l, false);
             emitter.asm.mov(0, ZERO);
         }
-        Some(_) => emitter.asm.mov(0, 24),
+        Some(_) => {
+            let done = emitter.asm.label();
+            emitter.asm.mov(0, INSERTS);
+            emitter.asm.b(done);
+            emitter.asm.bind(resize.unwrap());
+            emitter.asm.imm(4, RESIZE_FLAG as u64);
+            emitter.asm.r3(OR, 0, ROW, 4);
+            emitter.asm.bind(done);
+        }
     }
 
     let mut saved = Vec::new();
@@ -730,54 +922,236 @@ impl RegisterUsage {
     }
 }
 
+#[derive(Default)]
+struct LoopInvariants {
+    inputs: Vec<(usize, Reg)>,
+    outputs: [Option<Reg>; 2],
+    constants: Vec<(Value, Reg, Option<Reg>)>,
+    reserved: [u32; 2],
+}
+
+fn take_register(pool: &[Reg], reserved: &mut u32, keep: usize) -> Option<Reg> {
+    let mut free = pool.iter().copied().filter(|&r| *reserved & (1 << r) == 0);
+    let first = free.next()?;
+    if free.count() < keep {
+        return None;
+    }
+    *reserved |= 1 << first;
+    Some(first)
+}
+
+struct VectorAggregate {
+    count: Option<Reg>,
+    scalar_count: Reg,
+    sum: [Option<Reg>; 4],
+}
+
 impl Emitter<'_> {
-    fn loops(
-        &mut self,
-        layout: Option<&TableLayout>,
-        globals: &[GlobalRegisters],
-        (reserved_x, reserved_v): (u32, u32),
-        direct: bool,
-        used: &mut RegisterUsage,
-    ) {
+    fn loops(&mut self, reserved: [u32; 2], used: &mut RegisterUsage) {
         if self.mode == CodegenMode::NeonSimd {
             self.simd = true;
-            self.regs = Allocator::new(self.program, self.analysis, true, reserved_x, reserved_v);
-            self.row_loop(layout, globals, direct);
-            if layout.is_some_and(TableLayout::vector_global) {
-                for &(_, value) in globals {
-                    if let Some((Bank::D, r)) = value {
-                        self.asm.r2(0x7e70d800, r, r); // faddp d, v.2d
+            let pressure = self.analysis.register_pressure(self.program, true);
+            let mut vector_reserved = reserved;
+            let (vectors, unroll) = self.vector_setup(&mut vector_reserved[1], pressure[1]);
+            self.hoist(vector_reserved, pressure);
+            if unroll {
+                self.row_loop(&vectors, 4, used);
+                for v in &vectors {
+                    if let [Some(a), Some(b), Some(c), Some(d)] = v.sum {
+                        self.asm.r3(VFADD, a, a, b);
+                        self.asm.r3(VFADD, c, c, d);
+                        self.asm.r3(VFADD, a, a, c);
                     }
                 }
             }
-            used.record(&self.regs);
+            self.row_loop(&vectors, 1, used);
+            for v in &vectors {
+                if let Some(count) = v.count {
+                    self.asm.copy_to_x(Bank::Q, 4, count, 0);
+                    self.asm.copy_to_x(Bank::Q, 5, count, 1);
+                    self.asm.r3(ADD, 4, 4, 5);
+                    self.asm.r3(ADD, v.scalar_count, v.scalar_count, 4);
+                } else {
+                    // Global kernels always start at row zero.
+                    self.asm.r3(ADD, v.scalar_count, v.scalar_count, ROW);
+                }
+                if let Some(sum) = v.sum[0] {
+                    self.asm.r2(0x7e70d800, sum, sum); // faddp d, v.2d
+                }
+            }
         }
         self.simd = false;
-        self.regs = Allocator::new(self.program, self.analysis, false, reserved_x, reserved_v);
-        self.row_loop(layout, globals, direct);
-        used.record(&self.regs);
+        self.hoist(
+            reserved,
+            self.analysis.register_pressure(self.program, false),
+        );
+        self.row_loop(&[], 1, used);
     }
 
-    fn row_loop(
+    fn vector_setup(
         &mut self,
-        layout: Option<&TableLayout>,
-        globals: &[GlobalRegisters],
-        direct: bool,
-    ) {
+        reserved: &mut u32,
+        pressure: usize,
+    ) -> (Vec<VectorAggregate>, bool) {
+        let Sink::Aggregate { aggregates, .. } = self.program.sink() else {
+            return (Vec::new(), false);
+        };
+        if !self.layout.unwrap().vector_global() {
+            return (Vec::new(), false);
+        }
+        let mut vectors = Vec::with_capacity(aggregates.len());
+        for (agg, &(scalar_count, value)) in aggregates.iter().zip(self.globals) {
+            let count = if self.program.predicate().is_some() || self.analysis.nullable[agg.value] {
+                let r = take_register(VREGS, reserved, 8).unwrap();
+                self.asm.r3(VXOR, r, r, r);
+                Some(r)
+            } else {
+                None
+            };
+            vectors.push(VectorAggregate {
+                count,
+                scalar_count,
+                sum: [value.map(|(_, r)| r), None, None, None],
+            });
+        }
+        let sums = vectors.iter().filter(|v| v.sum[0].is_some()).count();
+        let free = VREGS.len() - reserved.count_ones() as usize;
+        let unroll = aggregates.len() <= 2 && sums > 0 && free >= pressure.max(8) + 3 * sums;
+        if unroll {
+            for v in &mut vectors {
+                if v.sum[0].is_some() {
+                    for s in &mut v.sum[1..] {
+                        let r = take_register(VREGS, reserved, 8).unwrap();
+                        self.asm.r3(VXOR, r, r, r);
+                        *s = Some(r);
+                    }
+                }
+            }
+        }
+        (vectors, unroll)
+    }
+
+    fn hoist(&mut self, mut reserved: [u32; 2], pressure: [usize; 2]) {
+        let mut invariants = LoopInvariants::default();
+        let keep_x = if self.simd { 0 } else { pressure[0].max(8) };
+        if let Sink::Project(projections) = self.program.sink() {
+            for (i, reg) in invariants
+                .outputs
+                .iter_mut()
+                .take(projections.len())
+                .enumerate()
+            {
+                if let Some(r) = take_register(GPRS, &mut reserved[0], keep_x) {
+                    self.asm.load(Bank::X, r, SLOT, i * size_of::<RawOutput>());
+                    *reg = Some(r);
+                }
+            }
+        }
+        for (i, node) in self.program.nodes().iter().enumerate() {
+            if invariants.inputs.len() == 8 {
+                break;
+            }
+            if let Op::Input(index) = node.op
+                && node.ty != Type::Bool
+                && self.analysis.active(i)
+                && !self.analysis.nullable[i]
+                && !invariants.inputs.iter().any(|&(column, _)| column == index)
+                && let Some(r) = take_register(GPRS, &mut reserved[0], keep_x)
+            {
+                self.asm.load(Bank::X, r, 1, index * size_of::<RawInput>());
+                invariants.inputs.push((index, r));
+            }
+        }
+
+        for (i, node) in self.program.nodes().iter().enumerate() {
+            if let Op::Constant(bits) = node.op
+                && self.analysis.active(i)
+            {
+                let bank = if self.simd {
+                    Bank::Q
+                } else if node.ty == Type::F64 {
+                    Bank::D
+                } else {
+                    Bank::X
+                };
+                let mask_bank = if self.simd { Bank::Q } else { Bank::X };
+                let mut next = reserved;
+                let mut take = |bank| {
+                    let b = usize::from(bank != Bank::X);
+                    take_register(
+                        if b == 0 { GPRS } else { VREGS },
+                        &mut next[b],
+                        pressure[b].max(8),
+                    )
+                };
+                if let Some(r) = take(bank) {
+                    let valid = if self.analysis.nullable[i] {
+                        let Some(v) = take(mask_bank) else { continue };
+                        self.constant(mask_bank, v, 0);
+                        Some(v)
+                    } else {
+                        None
+                    };
+                    self.constant(bank, r, bits.unwrap_or(0));
+                    invariants.constants.push((i, r, valid));
+                    reserved = next;
+                }
+            }
+        }
+        invariants.reserved = reserved;
+        self.invariants = invariants;
+    }
+
+    fn vector_offset(&self) -> Reg {
+        if self.resize.is_some() { SELECTED } else { 0 }
+    }
+
+    fn row_loop(&mut self, vectors: &[VectorAggregate], bodies: u32, used: &mut RegisterUsage) {
         let head = self.asm.label();
         let next = self.asm.label();
         let exit = self.asm.label();
         let step = if self.simd { 2 } else { 1 };
         self.asm.bind(head);
-        if self.simd {
-            self.asm.add_imm(4, ROW, 1);
+        let guard = step * bodies - 1;
+        if guard != 0 {
+            self.asm.add_imm(4, ROW, guard);
             self.asm.cmp(4, LEN);
         } else {
             self.asm.cmp(ROW, LEN);
         }
         self.asm.b_cond(Cond::Hs, exit);
+        for i in 0..bodies {
+            let [x, v] = self.invariants.reserved;
+            self.regs = Allocator::new(self.program, self.analysis, self.simd, x, v);
+            for &(constant, reg, valid) in &self.invariants.constants {
+                self.regs.bind_constant(constant, reg, valid);
+            }
+            if self.simd {
+                self.asm.lsl(self.vector_offset(), ROW, 3);
+            }
+            self.row_body(vectors, i as usize, next);
+            used.record(&self.regs);
+            if i + 1 < bodies {
+                self.asm.add_imm(ROW, ROW, step);
+            }
+        }
+        self.asm.bind(next);
+        self.asm.add_imm(ROW, ROW, step);
+        self.asm.b(head);
+        self.asm.bind(exit);
+    }
+
+    fn row_body(&mut self, vectors: &[VectorAggregate], accumulator: usize, next: Label) {
         for (i, node) in self.program.nodes().iter().copied().enumerate() {
             if !self.analysis.active(i) {
+                continue;
+            }
+            if self
+                .invariants
+                .constants
+                .iter()
+                .any(|&(constant, _, _)| constant == i)
+            {
                 continue;
             }
             self.regs.unpin();
@@ -803,13 +1177,13 @@ impl Emitter<'_> {
         match self.program.sink() {
             Sink::Project(values) => self.project(values),
             Sink::Aggregate { keys, aggregates } => {
-                self.aggregate(layout.unwrap(), keys, aggregates, globals, direct);
+                if self.simd && self.layout.unwrap().vector_global() {
+                    self.vector_global(aggregates, vectors, accumulator);
+                } else {
+                    self.aggregate(self.layout.unwrap(), keys, aggregates);
+                }
             }
         }
-        self.asm.bind(next);
-        self.asm.add_imm(ROW, ROW, step);
-        self.asm.b(head);
-        self.asm.bind(exit);
     }
 
     fn node(&mut self, value: Value, node: Node) {
@@ -891,8 +1265,21 @@ impl Emitter<'_> {
                     }
                 }
             }
-            Op::Binary(op, lhs, _) => {
-                self.compare(op, self.program.nodes()[lhs].ty, d, a, b);
+            Op::Binary(op, lhs, rhs) => {
+                let ty = self.program.nodes()[lhs].ty;
+                if ty == Type::F64
+                    && op != Binary::BitEq
+                    && float_constant(self.program.nodes()[rhs])
+                {
+                    self.compare_float_constant(op, d, a, b);
+                } else if ty == Type::F64
+                    && op != Binary::BitEq
+                    && float_constant(self.program.nodes()[lhs])
+                {
+                    self.compare_float_constant(reverse_comparison(op), d, b, a);
+                } else {
+                    self.compare(op, ty, d, a, b);
+                }
                 if let Some(valid) = valid {
                     self.combine_valid(valid, va, vb);
                 }
@@ -1045,8 +1432,17 @@ impl Emitter<'_> {
     }
 
     fn input(&mut self, index: usize, bank: Bank, ty: Type, d: Reg, valid: Option<Reg>) {
-        let offset = index * std::mem::size_of::<RawInput>();
-        self.asm.addr(4, 1, offset);
+        if let Some(&(_, base)) = self
+            .invariants
+            .inputs
+            .iter()
+            .find(|&&(column, _)| column == index)
+        {
+            let offset = if self.simd { self.vector_offset() } else { ROW };
+            self.asm.indexed(true, bank, d, base, offset);
+            return;
+        }
+        self.asm.addr(4, 1, index * size_of::<RawInput>());
         self.asm.load(Bank::X, 17, 4, 0);
         if ty == Type::Bool {
             self.asm.load(Bank::X, 16, 4, 16);
@@ -1058,11 +1454,9 @@ impl Emitter<'_> {
             } else {
                 self.bitmap(d, 17, 16, 0);
             }
-        } else if self.simd {
-            self.asm.r3(ADD | (3 << 10), 17, 17, ROW);
-            self.asm.load(Bank::Q, d, 17, 0);
         } else {
-            self.asm.indexed(true, bank, d, 17, ROW);
+            let offset = if self.simd { self.vector_offset() } else { ROW };
+            self.asm.indexed(true, bank, d, 17, offset);
         }
         if let Some(valid) = valid {
             self.asm.load(Bank::X, 17, 4, 8);
@@ -1139,6 +1533,67 @@ impl Emitter<'_> {
         }
     }
 
+    fn compare_float_constant(&mut self, op: Binary, d: Reg, a: Reg, b: Reg) {
+        let less = matches!(op, Binary::Lt | Binary::Le);
+        let equality = matches!(op, Binary::Eq | Binary::Ne);
+        if self.simd {
+            if equality {
+                self.asm.r3(VFCEQ, d, a, b);
+                if op == Binary::Ne {
+                    self.asm.not(Bank::Q, d, d);
+                }
+                return;
+            }
+            let instruction = if matches!(op, Binary::Lt | Binary::Gt) {
+                VFCGT
+            } else {
+                VFCGE
+            };
+            let (lhs, rhs) = if less { (b, a) } else { (a, b) };
+            self.asm.r3(instruction, d, lhs, rhs);
+            // IEEE comparison collapses signed zero. Restore the total order for
+            // the unordered lanes using the sign of the original NaN payload.
+            self.asm.r3(VFCEQ, 30, a, a);
+            self.asm
+                .r2(if less { 0x4f410400 } else { VCGE_ZERO }, 31, a);
+            self.asm.r3(VBIC, 31, 31, 30);
+            self.asm.r3(VOR, d, d, 31);
+            return;
+        }
+        let cond = match op {
+            Binary::Eq => Cond::Eq,
+            Binary::Ne => Cond::Ne,
+            Binary::Lt => Cond::Mi,
+            Binary::Le => Cond::Ls,
+            Binary::Gt => Cond::Gt,
+            Binary::Ge => Cond::Ge,
+            _ => unreachable!(),
+        };
+        self.asm.fcmp(a, b);
+        self.asm.mask(d, cond);
+        if equality {
+            return;
+        }
+        if self.mode == CodegenMode::Branchy {
+            let done = self.asm.label();
+            self.asm.b_cond(Cond::Vc, done);
+            self.asm.copy_to_x(Bank::D, 4, a, 0);
+            self.asm.asr(d, 4, 63);
+            if !less {
+                self.asm.not(Bank::X, d, d);
+            }
+            self.asm.bind(done);
+        } else {
+            self.asm.copy_to_x(Bank::D, 4, a, 0);
+            self.asm.asr(4, 4, 63);
+            if less {
+                self.asm.select(Bank::X, d, d, 4, Cond::Vc);
+            } else {
+                self.asm.select_invert(d, d, 4, Cond::Vc);
+            }
+        }
+    }
+
     fn vector_float_order(&mut self, a: Reg, b: Reg, dest: Reg, strict: bool) {
         // For ordered lanes, IEEE comparison already collapses signed zero. Both FP
         // comparisons are false for NaNs, so use Arrow's total order for those lanes.
@@ -1186,9 +1641,9 @@ impl Emitter<'_> {
                 self.regs.unpin();
                 let reg = self.regs.value(&mut self.asm, v);
                 let valid = self.regs.validity(&mut self.asm, v);
-                self.asm.load(Bank::X, 4, 2, i * 16);
-                self.asm.r3(ADD | (3 << 10), 4, 4, CURSOR);
-                self.asm.store(Bank::Q, reg, 4, 0);
+                let base = self.output_base(i);
+                self.asm
+                    .indexed(false, Bank::Q, reg, base, self.vector_offset());
                 if let Some(valid) = valid {
                     for lane in 0..2 {
                         self.asm.copy_to_x(Bank::Q, 6, valid, lane);
@@ -1206,12 +1661,12 @@ impl Emitter<'_> {
                 let reg = self.regs.value(&mut self.asm, v);
                 let valid = self.regs.validity(&mut self.asm, v);
                 let bank = self.regs.bank(v);
-                self.asm.load(Bank::X, 4, 2, i * 16);
+                let base = self.output_base(i);
                 if self.simd {
                     self.asm.copy_to_x(bank, 6, reg, lane);
-                    self.asm.indexed(false, Bank::X, 6, 4, CURSOR);
+                    self.asm.indexed(false, Bank::X, 6, base, CURSOR);
                 } else {
-                    self.asm.indexed(false, bank, reg, 4, CURSOR);
+                    self.asm.indexed(false, bank, reg, base, CURSOR);
                 }
                 if let Some(valid) = valid {
                     self.asm.copy_to_x(self.regs.mask_bank(), 6, valid, lane);
@@ -1228,6 +1683,15 @@ impl Emitter<'_> {
         }
     }
 
+    fn output_base(&mut self, i: usize) -> Reg {
+        if let Some(r) = self.invariants.outputs.get(i).copied().flatten() {
+            r
+        } else {
+            self.asm.load(Bank::X, 4, SLOT, i * size_of::<RawOutput>());
+            4
+        }
+    }
+
     fn store_bitmap(&mut self, i: usize, index: Reg) {
         self.asm.load(Bank::X, 4, 2, i * 16 + 8);
         self.asm.low_bits(5, index, 3);
@@ -1241,10 +1705,9 @@ impl Emitter<'_> {
         self.asm.byte(false, 16, 4, 17);
     }
 
-    fn global_state(&mut self, layout: &TableLayout, regs: &[GlobalRegisters], load: bool) {
-        self.asm.load(Bank::X, SLOT, 0, 24);
-        for (i, &(count, value)) in regs.iter().enumerate() {
-            let offset = layout.state_offset(i);
+    fn global_state(&mut self, layout: &TableLayout, load: bool) {
+        for (i, &(count, value)) in self.globals.iter().enumerate() {
+            let offset = layout.count_word(i) * 8;
             let mut transfer = |bank, reg, offset| {
                 if load {
                     self.asm.load(bank, reg, SLOT, offset)
@@ -1259,142 +1722,173 @@ impl Emitter<'_> {
         }
     }
 
-    fn aggregate(
-        &mut self,
-        layout: &TableLayout,
-        keys: &[Value],
-        aggregates: &[Aggregate],
-        globals: &[GlobalRegisters],
-        direct: bool,
-    ) {
+    fn aggregate(&mut self, layout: &TableLayout, keys: &[Value], aggregates: &[Aggregate]) {
         let predicate = self
             .program
             .predicate()
             .filter(|_| self.mode != CodegenMode::Branchy);
-        if self.simd && layout.vector_global() {
-            self.vector_global(predicate, aggregates, globals);
-            return;
+        let grouped = !keys.is_empty();
+        let spilled_lanes =
+            self.simd && grouped && predicate.is_some() && self.regs.has_spilled_live();
+        if spilled_lanes {
+            self.regs.spill_live(&mut self.asm);
         }
         for lane in 0..if self.simd { 2 } else { 1 } {
+            let done = self.asm.label();
             self.regs.unpin();
             if let Some(p) = predicate {
                 self.predicate_mask(p, SELECTED, lane);
-            } else {
+                if grouped {
+                    // Only grouped sinks need to suppress probes and insertion for rejected rows.
+                    self.asm.cbz(SELECTED, done);
+                }
+            } else if !grouped {
                 self.asm.not(Bank::X, SELECTED, ZERO);
             }
-            let done = self.asm.label();
-            if direct {
-                self.direct_slot(layout, keys, lane);
-            } else if !keys.is_empty() {
-                // A rejected row must not create a group or probe the table.
-                self.asm.cbz(SELECTED, done);
+            if grouped {
                 self.group_slot(layout, keys, lane);
+                if layout.shared {
+                    self.asm.mov(5, 4); // group_slot leaves the existing shared count in x4
+                } else {
+                    // The predicate has already been checked before probing.
+                    self.asm.not(Bank::X, SELECTED, ZERO);
+                }
             }
+
             for (i, agg) in aggregates.iter().enumerate() {
+                if layout.shared && agg.kind == AggregateKind::Count {
+                    continue;
+                }
                 self.regs.unpin();
                 let v = self.regs.value(&mut self.asm, agg.value);
-                let valid = self.regs.validity(&mut self.asm, agg.value);
-                let vbank = self.regs.bank(agg.value);
-                if let Some(valid) = valid {
-                    self.asm.copy_to_x(self.regs.mask_bank(), 4, valid, lane);
-                    self.asm.r3(AND, 4, 4, SELECTED);
-                } else {
-                    self.asm.mov(4, SELECTED);
+                if !layout.shared {
+                    if let Some(valid) = self.regs.validity(&mut self.asm, agg.value) {
+                        self.asm.copy_to_x(self.regs.mask_bank(), 4, valid, lane);
+                        self.asm.r3(AND, 4, 4, SELECTED);
+                    } else {
+                        self.asm.mov(4, SELECTED);
+                    }
                 }
-                let offset = layout.state_offset(i);
+                let count_offset = layout.count_word(i) * 8;
+                let value_offset = layout.value_words[i].unwrap() * 8;
                 let bank = if layout.values[i].1 == Type::F64 {
                     Bank::D
                 } else {
                     Bank::X
                 };
-                let grouped = !keys.is_empty();
                 let (count, current) = if grouped {
-                    self.asm.load(Bank::X, 5, SLOT, offset);
-                    if agg.kind != AggregateKind::Count {
-                        self.asm
-                            .load(bank, if bank == Bank::D { 30 } else { 6 }, SLOT, offset + 8);
+                    if !layout.shared {
+                        self.asm.load(Bank::X, 5, SLOT, count_offset);
                     }
-                    (5, if bank == Bank::D { 30 } else { 6 })
+                    let current = if bank == Bank::D { 30 } else { 6 };
+                    if agg.kind != AggregateKind::Count {
+                        self.asm.load(bank, current, SLOT, value_offset);
+                    }
+                    (5, current)
                 } else {
-                    let (count, value) = globals[i];
+                    let (count, value) = self.globals[i];
                     (count, value.map_or(ZERO, |(_, r)| r))
                 };
                 if agg.kind != AggregateKind::Count {
-                    let argument = if self.simd {
-                        self.asm.copy_to_x(vbank, 16, v, lane);
-                        if bank == Bank::D {
-                            self.asm.copy_from_x(bank, 31, 16);
-                            31
+                    let argument = if !self.simd {
+                        v
+                    } else if bank == Bank::D {
+                        if lane == 0 {
+                            v
                         } else {
-                            16
+                            self.asm.dup_d(31, v, lane);
+                            31
                         }
                     } else {
-                        v
+                        self.asm.copy_to_x(Bank::Q, 16, v, lane);
+                        16
                     };
-                    self.update(agg.kind, bank, count, current, argument);
+                    self.update(agg.kind, bank, count, current, argument, !layout.shared);
                 }
-                self.asm.r3(SUB, count, count, 4);
-                if grouped {
-                    self.asm.store(Bank::X, count, SLOT, offset);
-                    if agg.kind != AggregateKind::Count {
-                        self.asm.store(bank, current, SLOT, offset + 8);
+                if !layout.shared {
+                    self.asm.r3(SUB, count, count, 4);
+                    if grouped {
+                        self.asm.store(Bank::X, count, SLOT, count_offset);
                     }
                 }
+                if grouped && agg.kind != AggregateKind::Count {
+                    self.asm.store(bank, current, SLOT, value_offset);
+                }
+            }
+            if layout.shared {
+                self.asm.add_imm(5, 5, 1);
+                self.asm.store(Bank::X, 5, SLOT, 0);
             }
             self.asm.bind(done);
+            if spilled_lanes {
+                // A rejected lane skipped its reloads. The next lane must read
+                // from the same spill homes regardless of the branch outcome.
+                self.regs.forget_registers();
+            }
         }
     }
 
     fn vector_global(
         &mut self,
-        predicate: Option<Value>,
         aggregates: &[Aggregate],
-        globals: &[GlobalRegisters],
+        vectors: &[VectorAggregate],
+        accumulator: usize,
     ) {
-        for (agg, &(count, current)) in aggregates.iter().zip(globals) {
+        for (agg, state) in aggregates.iter().zip(vectors) {
             self.regs.unpin();
-            let sel = predicate.map(|p| {
-                let data = self.regs.value(&mut self.asm, p);
-                let valid = self.regs.validity(&mut self.asm, p);
-                (data, valid)
-            });
-            let arg = self.regs.value(&mut self.asm, agg.value);
-            let valid = self.regs.validity(&mut self.asm, agg.value);
-            if sel.is_some() || valid.is_some() {
-                if let Some((data, pv)) = sel {
-                    if let Some(pv) = pv {
+            let arg = state.sum[accumulator].map(|_| self.regs.value(&mut self.asm, agg.value));
+            if let Some(count) = state.count {
+                let valid = self.regs.validity(&mut self.asm, agg.value);
+                let mut mask = if let Some(p) = self.program.predicate() {
+                    let data = self.regs.value(&mut self.asm, p);
+                    if let Some(pv) = self.regs.validity(&mut self.asm, p) {
                         self.asm.r3(VAND, 30, data, pv);
+                        Some(30)
                     } else {
-                        self.asm.move_value(Bank::Q, 30, data);
-                    }
-                    if let Some(valid) = valid {
-                        self.asm.r3(VAND, 30, 30, valid);
+                        Some(data)
                     }
                 } else {
-                    self.asm.move_value(Bank::Q, 30, valid.unwrap());
+                    None
+                };
+                if let (Some(sel), Some(valid)) = (mask, valid) {
+                    self.asm.r3(VAND, 30, sel, valid);
+                    mask = Some(30);
                 }
-                self.asm.copy_to_x(Bank::Q, 4, 30, 0);
-                self.asm.copy_to_x(Bank::Q, 5, 30, 1);
-                self.asm.r3(ADD, 4, 4, 5);
-                self.asm.r3(SUB, count, count, 4);
-                if let Some((_, current)) = current {
+                let mask = mask.or(valid).unwrap();
+                self.asm.r3(VSUB, count, count, mask);
+                if let Some((current, arg)) = state.sum[accumulator].zip(arg) {
                     self.asm.r3(VFADD, 31, current, arg);
+                    if mask != 30 {
+                        self.asm.move_value(Bank::Q, 30, mask);
+                    }
                     self.asm.r3(VBSL, 30, 31, current);
                     self.asm.move_value(Bank::Q, current, 30);
                 }
-            } else {
-                self.asm.add_imm(count, count, 2);
-                if let Some((_, current)) = current {
-                    self.asm.r3(VFADD, current, current, arg);
-                }
+            } else if let Some((current, arg)) = state.sum[accumulator].zip(arg) {
+                self.asm.r3(VFADD, current, current, arg);
             }
         }
     }
 
-    fn update(&mut self, kind: AggregateKind, bank: Bank, count: Reg, current: Reg, argument: Reg) {
+    fn update(
+        &mut self,
+        kind: AggregateKind,
+        bank: Bank,
+        count: Reg,
+        current: Reg,
+        argument: Reg,
+        masked: bool,
+    ) {
         match kind {
             AggregateKind::Sum | AggregateKind::Avg => {
-                if bank == Bank::D {
+                if !masked {
+                    self.asm.r3(
+                        if bank == Bank::D { FADD } else { ADD },
+                        current,
+                        current,
+                        argument,
+                    );
+                } else if bank == Bank::D {
                     self.asm.r3(FADD, 31, current, argument);
                     self.asm.cmp_zero(4);
                     self.asm.select(bank, current, 31, current, Cond::Ne);
@@ -1422,8 +1916,13 @@ impl Emitter<'_> {
                     },
                 );
                 self.asm.cmp_zero(count);
+                if !masked {
+                    self.asm.not(Bank::X, 4, ZERO);
+                }
                 self.asm.select(Bank::X, 17, 4, 17, Cond::Eq);
-                self.asm.r3(AND, 17, 17, 4);
+                if masked {
+                    self.asm.r3(AND, 17, 17, 4);
+                }
                 self.asm.cmp_zero(17);
                 self.asm.select(bank, current, argument, current, Cond::Ne);
             }
@@ -1431,51 +1930,30 @@ impl Emitter<'_> {
         }
     }
 
-    fn direct_slot(&mut self, layout: &TableLayout, keys: &[Value], lane: u32) {
-        for (i, &key) in keys.iter().enumerate() {
-            self.regs.unpin();
-            let value = self.regs.value(&mut self.asm, key);
-            self.asm
-                .copy_to_x(self.regs.bank(key), 19 + i as Reg, value, lane);
-        }
-        self.asm.load(Bank::X, 23, 0, 24);
-        self.asm.r3(ADD | (2 << 10), 22, 20, 19);
-        self.asm.r3(
-            ADD | ((layout.stride * 8).trailing_zeros() << 10),
-            SLOT,
-            23,
-            22,
-        );
-        self.asm.load(Bank::X, 4, SLOT, 0);
-        self.asm.low_bits(5, SELECTED, 1);
-        self.asm.r3(OR, 4, 4, 5);
-        self.asm.store(Bank::X, 4, SLOT, 0);
-        self.asm.store(Bank::X, 19, SLOT, 8);
-        self.asm.store(Bank::X, 20, SLOT, 16);
-        self.asm.imm(5, 3);
-        self.asm.store(Bank::X, 5, SLOT, 24);
-    }
-
     fn group_slot(&mut self, layout: &TableLayout, keys: &[Value], lane: u32) {
-        self.asm.mov(20, ZERO);
-        self.asm.mov(21, ZERO);
+        let track_validity = !layout.shared && !layout.single_key;
+        if keys.len() == 1 && track_validity {
+            self.asm.mov(20, ZERO);
+        }
+        if track_validity {
+            self.asm.mov(21, ZERO);
+        }
         for (i, &key) in keys.iter().enumerate() {
             self.regs.unpin();
             let value = self.regs.value(&mut self.asm, key);
-            let valid = self.regs.validity(&mut self.asm, key);
             let reg = 19 + i as Reg;
             self.asm.copy_to_x(self.regs.bank(key), reg, value, lane);
-            if let Some(valid) = valid {
-                self.asm.copy_to_x(self.regs.mask_bank(), 4, valid, lane);
-                self.asm.r3(AND, reg, reg, 4);
-                self.asm.low_bits(4, 4, 1);
-                self.asm.r3(OR | (i as u32) << 10, 21, 21, 4);
-            } else {
-                self.asm.add_imm(21, 21, 1 << i);
+            if track_validity {
+                if let Some(valid) = self.regs.validity(&mut self.asm, key) {
+                    self.asm.copy_to_x(self.regs.mask_bank(), 4, valid, lane);
+                    self.asm.r3(AND, reg, reg, 4);
+                    self.asm.low_bits(4, 4, 1);
+                    self.asm.r3(OR | (i as u32) << 10, 21, 21, 4);
+                } else {
+                    self.asm.add_imm(21, 21, 1 << i);
+                }
             }
         }
-        let base = 23;
-        self.asm.load(Bank::X, base, 0, 24);
         let hashed = self.asm.label();
         let probe = self.asm.label();
         let advance = self.asm.label();
@@ -1485,50 +1963,78 @@ impl Emitter<'_> {
         let stride_shift = (layout.stride * 8).trailing_zeros();
         let direct = layout.direct();
         if direct != 0 {
-            self.asm.imm(4, 3);
-            self.asm.cmp(21, 4);
-            self.asm.b_cond(Cond::Ne, hashed);
-            self.asm.imm(4, 4);
-            self.asm.cmp(19, 4);
-            self.asm.b_cond(Cond::Hs, hashed);
-            self.asm.cmp(20, 4);
+            if track_validity {
+                self.asm.cmp_imm(21, 3);
+                self.asm.b_cond(Cond::Ne, hashed);
+            }
+            self.asm.r3(OR, 4, 19, 20);
+            self.asm.cmp_imm(4, 4);
             self.asm.b_cond(Cond::Hs, hashed);
             self.asm.r3(ADD | (2 << 10), 22, 20, 19);
-            self.asm.r3(ADD | (stride_shift << 10), SLOT, base, 22);
+            self.asm.r3(ADD | (stride_shift << 10), SLOT, TABLE, 22);
             self.asm.load(Bank::X, 4, SLOT, 0);
             self.asm.cbz(4, init);
             self.asm.b(found);
         }
         self.asm.bind(hashed);
-        self.asm.addr(base, base, direct * layout.stride * 8);
-        self.asm.imm(16, HASH_MULTIPLIER);
-        self.asm.r3(MUL, 22, 20, 16);
-        self.asm.r3(XOR, 22, 22, 19);
-        self.asm.r3(XOR, 22, 22, 21);
-        self.asm.r3(MUL, 22, 22, 16);
-        self.asm.r3(LSRV, 22, 22, 26);
+        let base = if direct == 0 {
+            TABLE
+        } else {
+            self.asm.addr(17, TABLE, direct * layout.stride * 8);
+            17
+        };
+        let mixed = if layout.single_key {
+            19
+        } else {
+            self.asm.r3(MUL, 22, 20, HASH_FACTOR);
+            self.asm.r3(XOR, 22, 22, 19);
+            if track_validity {
+                self.asm.r3(XOR, 22, 22, 21);
+            }
+            22
+        };
+        self.asm.r3(MUL, 22, mixed, HASH_FACTOR);
+        self.asm.r3(LSRV, 22, 22, HASH_SHIFT);
         self.asm.bind(probe);
         self.asm.r3(ADD | (stride_shift << 10), SLOT, base, 22);
         self.asm.load(Bank::X, 4, SLOT, 0);
         self.asm.cbz(4, insert);
-        for (i, key) in [19, 20, 21].into_iter().enumerate() {
-            self.asm.load(Bank::X, 4, SLOT, 8 * (i + 1));
-            self.asm.cmp(4, key);
-            self.asm.b_cond(Cond::Ne, advance);
+        let key_words = if track_validity { 3 } else { keys.len() };
+        for i in 0..key_words {
+            self.asm.load(Bank::X, 5, SLOT, 8 * (i + 1));
+            self.asm.cmp(5, 19 + i as Reg);
+            if i + 1 == key_words {
+                self.asm.b_cond(Cond::Eq, found);
+            } else {
+                self.asm.b_cond(Cond::Ne, advance);
+            }
         }
-        self.asm.b(found);
         self.asm.bind(advance);
         self.asm.add_imm(22, 22, 1);
-        self.asm.r3(AND, 22, 22, 25);
+        self.asm.r3(AND, 22, 22, HASH_MASK);
         self.asm.b(probe);
         self.asm.bind(insert);
-        self.asm.add_imm(24, 24, 1);
+        let room = self.asm.label();
+        self.asm.cmp(INSERTS, INSERT_LIMIT);
+        self.asm.b_cond(Cond::Ne, room);
+        if lane != 0 {
+            self.asm.add_imm(ROW, ROW, lane);
+        }
+        self.asm.b(self.resize.unwrap());
+        self.asm.bind(room);
+        self.asm.add_imm(INSERTS, INSERTS, 1);
         self.asm.bind(init);
-        self.asm.imm(4, 1);
-        self.asm.store(Bank::X, 4, SLOT, 0);
         self.asm.store(Bank::X, 19, SLOT, 8);
-        self.asm.store(Bank::X, 20, SLOT, 16);
-        self.asm.store(Bank::X, 21, SLOT, 24);
+        if key_words >= 2 {
+            self.asm.store(Bank::X, 20, SLOT, 16);
+        }
+        if track_validity {
+            self.asm.store(Bank::X, 21, SLOT, 24);
+        }
+        if !layout.shared {
+            self.asm.imm(4, 1);
+            self.asm.store(Bank::X, 4, SLOT, 0);
+        }
         self.asm.bind(found);
     }
 }
@@ -1537,4 +2043,167 @@ fn order_key(asm: &mut Asm, value: Reg, scratch: Reg) {
     asm.asr(scratch, value, 63);
     asm.lsr(scratch, scratch, 1);
     asm.r3(XOR, value, value, scratch);
+}
+
+fn float_constant(node: Node) -> bool {
+    matches!(node.op, Op::Constant(Some(bits)) if !f64::from_bits(bits).is_nan())
+}
+
+fn reverse_comparison(op: Binary) -> Binary {
+    match op {
+        Binary::Lt => Binary::Gt,
+        Binary::Le => Binary::Ge,
+        Binary::Gt => Binary::Lt,
+        Binary::Ge => Binary::Le,
+        _ => op,
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use crate::ir::Builder;
+
+    fn inputs<'a>(keys: &'a [i64], values: &'a [f64]) -> [Input<'a>; 2] {
+        [
+            Input {
+                values: InputValues::I64(keys),
+                validity: None,
+            },
+            Input {
+                values: InputValues::F64(values),
+                validity: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn grouped_resize_resumes_each_lane_from_16_to_131072_mid_batch() {
+        const GROUPS: usize = 100_000;
+        let mut b = Builder::default();
+        let key = b.input(0, Type::I64);
+        let value = b.input(1, Type::F64);
+        let program = b.finish(
+            None,
+            Sink::Aggregate {
+                keys: vec![key],
+                aggregates: vec![
+                    Aggregate {
+                        kind: AggregateKind::Sum,
+                        value,
+                    },
+                    Aggregate {
+                        kind: AggregateKind::Count,
+                        value,
+                    },
+                ],
+            },
+        );
+
+        for mode in [
+            CodegenMode::Branchy,
+            CodegenMode::Branchless,
+            CodegenMode::NeonSimd,
+        ] {
+            let kernel = CompiledKernel::compile(&program, mode, false).unwrap();
+            for prefix in [0, 1] {
+                // The 13th distinct key lands on lane 0, or on lane 1 after a duplicate.
+                let mut keys = vec![-50_000; prefix];
+                keys.extend(-50_000..50_000);
+                let values = vec![1.5; keys.len()];
+                let mut table = kernel.aggregate_table().unwrap();
+                assert_eq!(table.capacity, 16);
+                kernel
+                    .aggregate(&inputs(&keys, &values), keys.len(), &mut table)
+                    .unwrap();
+                assert_eq!(table.capacity, 131_072);
+                assert_eq!(table.hash_count, GROUPS);
+                assert_eq!(
+                    std::mem::size_of_val(table.words.as_slice()),
+                    4 * 1024 * 1024
+                );
+                assert_eq!(table.words.as_slice().as_ptr().align_offset(128), 0);
+
+                // Another full batch of existing keys must not reserve or grow the table.
+                let keys: Vec<_> = (-50_000..50_000).rev().collect();
+                kernel
+                    .aggregate(&inputs(&keys, &vec![0.5; GROUPS]), GROUPS, &mut table)
+                    .unwrap();
+                assert_eq!(table.capacity, 131_072);
+                let mut seen = vec![false; GROUPS];
+                for slot in table.rows() {
+                    let i = (table.key(slot, 0).unwrap() + 50_000) as usize;
+                    assert!(!std::mem::replace(&mut seen[i], true));
+                    let extra = if i == 0 { prefix } else { 0 };
+                    assert_eq!(
+                        table.aggregate_state(slot, 0),
+                        (2 + extra as u64, (2.0 + 1.5 * extra as f64).to_bits())
+                    );
+                    assert_eq!(table.aggregate_state(slot, 1).0, 2 + extra as u64);
+                }
+                assert!(seen.into_iter().all(|x| x));
+            }
+            let mut table = kernel.aggregate_table().unwrap();
+            let keys: Vec<_> = (0..13).collect();
+            kernel
+                .aggregate(&inputs(&keys, &[3.0; 13]), 13, &mut table)
+                .unwrap();
+            assert_eq!(table.capacity, 32);
+            assert_eq!(table.rows().count(), 13);
+            assert!(
+                table
+                    .rows()
+                    .all(|s| table.aggregate_state(s, 0) == (1, 3.0_f64.to_bits()))
+            );
+        }
+    }
+
+    #[test]
+    fn selectivity_global_loops_only_branch_on_row_bounds() {
+        let mut b = Builder::default();
+        let x = b.input(0, Type::F64);
+        let y = b.input(1, Type::F64);
+        let p1 = b.input(2, Type::F64);
+        let p2 = b.input(3, Type::F64);
+        let half = b.constant(Type::F64, Some(0.5_f64.to_bits()));
+        let lo = b.binary(Binary::Gt, p1, half);
+        let hi = b.binary(Binary::Le, p2, half);
+        let predicate = b.binary(Binary::And, lo, hi);
+        let sum = b.binary(Binary::Mul, x, y);
+        let program = b.finish(
+            Some(predicate),
+            Sink::Aggregate {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    kind: AggregateKind::Sum,
+                    value: sum,
+                }],
+            },
+        );
+        let analysis = Analysis::new(&program, false, false);
+        let layout = CompiledKernel::layout(&program, &analysis, true, true)
+            .unwrap()
+            .unwrap();
+        for (mode, loop_count) in [(CodegenMode::Branchless, 1), (CodegenMode::NeonSimd, 3)] {
+            let (words, _) = emit(&program, &analysis, mode, Some(&layout)).unwrap();
+            let mut bounds = 0;
+            let mut vector_counts = 0;
+            for word in words {
+                assert_ne!(word & 0x7e000000, 0x34000000, "CBZ/CBNZ");
+                assert_ne!(word & 0x7e000000, 0x36000000, "TBZ/TBNZ");
+                if word & 0xff000000 == 0x54000000 {
+                    assert_eq!(word & 0xf, Cond::Hs as u32);
+                    bounds += 1;
+                }
+                if word & 0xffe0fc00 == VSUB {
+                    vector_counts += 1;
+                }
+            }
+            assert_eq!(bounds, loop_count);
+            assert_eq!(
+                vector_counts,
+                if mode == CodegenMode::NeonSimd { 5 } else { 0 }
+            );
+        }
+    }
 }

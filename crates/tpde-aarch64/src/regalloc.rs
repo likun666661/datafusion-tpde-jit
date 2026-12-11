@@ -2,10 +2,10 @@ use crate::analysis::Analysis;
 use crate::enc::{Asm, Bank, Reg, SP};
 use crate::ir::{Program, Type, Value};
 
-const GPRS: &[Reg] = &[
+pub(crate) const GPRS: &[Reg] = &[
     9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
 ];
-const VREGS: &[Reg] = &[
+pub(crate) const VREGS: &[Reg] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 8, 9, 10, 11,
     12, 13, 14, 15,
 ];
@@ -87,6 +87,42 @@ impl<'a> Allocator<'a> {
         self.pinned_v = 0;
     }
 
+    /// The loop's invariant register mask keeps these assignments out of the pool.
+    pub fn bind_constant(&mut self, value: Value, reg: Reg, valid: Option<Reg>) {
+        self.locations[value * 2].reg = Some(reg);
+        self.locations[value * 2 + 1].reg = valid;
+    }
+
+    pub fn has_spilled_live(&self) -> bool {
+        self.locations
+            .iter()
+            .any(|loc| loc.spill.is_some() && loc.reg.is_none())
+    }
+
+    pub fn spill_live(&mut self, asm: &mut Asm) {
+        for (bank, owners) in [(Bank::X, &self.integer), (Bank::Q, &self.vector)] {
+            for (reg, &id) in owners.iter().enumerate() {
+                if let Some(id) = id
+                    && self.locations[id].spill.is_none()
+                {
+                    let slot = spill_slot(&mut self.free_spills, &mut self.spills);
+                    self.locations[id].spill = Some(slot);
+                    asm.store(bank, reg as Reg, SP, slot * 16);
+                }
+            }
+        }
+        self.forget_registers();
+    }
+
+    pub fn forget_registers(&mut self) {
+        for owners in [&mut self.integer, &mut self.vector] {
+            for id in owners.iter_mut().filter_map(Option::take) {
+                self.locations[id].reg = None;
+            }
+        }
+        self.unpin();
+    }
+
     pub fn value(&mut self, asm: &mut Asm, v: Value) -> Reg {
         self.acquire(asm, v * 2, self.bank(v))
     }
@@ -159,11 +195,7 @@ impl<'a> Allocator<'a> {
                 let loc = &mut self.locations[evicted];
                 loc.reg = None;
                 if loc.spill.is_none() {
-                    let slot = self.free_spills.pop().unwrap_or_else(|| {
-                        let slot = self.spills;
-                        self.spills += 1;
-                        slot
-                    });
+                    let slot = spill_slot(&mut self.free_spills, &mut self.spills);
                     asm.store(bank, reg, SP, slot * 16);
                     loc.spill = Some(slot);
                 }
@@ -178,4 +210,12 @@ impl<'a> Allocator<'a> {
         *pinned |= 1 << reg;
         reg
     }
+}
+
+fn spill_slot(free_spills: &mut Vec<usize>, spills: &mut usize) -> usize {
+    free_spills.pop().unwrap_or_else(|| {
+        let slot = *spills;
+        *spills += 1;
+        slot
+    })
 }

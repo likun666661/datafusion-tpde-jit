@@ -1,16 +1,16 @@
 workload,contender,compile_us,exec_ms,total_ms,speedup_vs_df,verified,used_jit
-MemBW-Sum,DataFusion-Native,0.000,1.626,1.626,1.000000,true,false
-MemBW-Sum,TPDE-JIT (Force-On),24.833,11.898,11.898,0.136634,true,true
-MemBW-Sum,TPDE-JIT (Cost-Guarded),0.000,1.635,1.635,0.994038,true,false
-MemBW-Sum,Cranelift-JIT,49.500,5.713,5.713,0.284535,true,true
-MemBW-Sum,Rust-AOT (-O3),0.000,4.938,4.938,0.329232,true,false
-Tiny-500-Cold,DataFusion-Native,0.000,0.007,0.157,1.000000,true,false
-Tiny-500-Cold,TPDE-JIT (Force-On),5.875,0.005,0.167,0.938141,true,true
-Tiny-500-Cold,TPDE-JIT (Cost-Guarded),0.000,0.007,0.171,0.918888,true,false
-Tiny-500-Cold,Cranelift-JIT,56.417,0.001,0.062,2.541197,true,true
-Tiny-500-Cold,Rust-AOT (-O3),0.000,0.000,0.000,938.371257,true,false
-LLC-Thrash-1M-Groups,DataFusion-Native,0.000,172.548,172.548,1.000000,true,false
-LLC-Thrash-1M-Groups,TPDE-JIT (Force-On),24.959,117.205,117.205,1.472184,true,true
-LLC-Thrash-1M-Groups,TPDE-JIT (Cost-Guarded),0.000,166.280,166.280,1.037693,true,false
-LLC-Thrash-1M-Groups,Cranelift-JIT,99.250,181.884,181.884,0.948668,true,true
-LLC-Thrash-1M-Groups,Rust-AOT (-O3),0.000,419.209,419.209,0.411603,true,false
+MemBW-Sum,DataFusion-Native,0.000,1.615,1.615,1.000000,true,false
+MemBW-Sum,TPDE-JIT (Force-On),30.374,1.396,1.396,1.157185,true,true
+MemBW-Sum,TPDE-JIT (Cost-Guarded),0.000,1.634,1.634,0.988753,true,false
+MemBW-Sum,Cranelift-JIT,53.083,5.576,5.576,0.289681,true,true
+MemBW-Sum,Rust-AOT (-O3),0.000,4.909,4.909,0.329050,true,false
+Tiny-500-Cold,DataFusion-Native,0.000,0.008,0.167,1.000000,true,false
+Tiny-500-Cold,TPDE-JIT (Force-On),6.167,0.005,0.167,1.002748,true,true
+Tiny-500-Cold,TPDE-JIT (Cost-Guarded),0.000,0.008,0.171,0.979005,true,false
+Tiny-500-Cold,Cranelift-JIT,59.625,0.000,0.064,2.604532,true,true
+Tiny-500-Cold,Rust-AOT (-O3),0.000,0.000,0.000,1000.748503,true,false
+LLC-Thrash-1M-Groups,DataFusion-Native,0.000,172.603,172.603,1.000000,true,false
+LLC-Thrash-1M-Groups,TPDE-JIT (Force-On),26.541,74.118,74.118,2.328769,true,true
+LLC-Thrash-1M-Groups,TPDE-JIT (Cost-Guarded),0.000,166.019,166.019,1.039657,true,false
+LLC-Thrash-1M-Groups,Cranelift-JIT,108.000,189.164,189.164,0.912451,true,true
+LLC-Thrash-1M-Groups,Rust-AOT (-O3),0.000,570.201,570.201,0.302706,true,false
