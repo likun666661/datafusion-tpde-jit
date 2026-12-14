@@ -1,0 +1,13 @@
+query,threads,contender,plan_us,exec_ms,sip_prune_pct,speedup_vs_df,verified
+Star-Snowflake,1,DataFusion-56-Native,1234.208,14.009583,0.000,1.00000,true
+Star-Snowflake,1,Naive-LeftDeep-NoCBO,1279.041,18.702834,0.000,0.74906,true
+Star-Snowflake,1,DPccp-CBO-Only,1506.542,7.133583,0.000,1.96389,true
+Star-Snowflake,1,DPccp-CBO + Bloom-SIP,1353.542,15.715833,97.915,0.89143,true
+Star-Snowflake,1,DPccp-Misest-100x,1222.583,29.140000,0.000,0.48077,true
+Star-Snowflake,8,DataFusion-56-Native,1334.833,3.940625,0.000,1.00000,true
+Star-Snowflake,8,Naive-LeftDeep-NoCBO,1280.459,5.683416,0.000,0.69336,true
+Star-Snowflake,8,DPccp-CBO-Only,1358.541,2.374709,0.000,1.65941,true
+Star-Snowflake,8,DPccp-CBO + Bloom-SIP,1213.667,4.321042,97.915,0.91196,true
+Star-Snowflake,8,DPccp-Misest-100x,1196.750,16.699625,0.000,0.23597,true
+Star-Snowflake,1,DuckDB-2.0.1,1832.750,5.857459,,2.39175,true
+Star-Snowflake,8,DuckDB-2.0.1,580.250,2.738250,,1.43910,true

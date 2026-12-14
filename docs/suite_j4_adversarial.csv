@@ -1,0 +1,9 @@
+workload,threads,contender,exec_ms,speedup_vs_df,used_wcoj,verified
+Two-Table,1,DataFusion-56-Native,1.409875,1.00000,false,true
+Two-Table,1,Forced-WCOJ-Trie,22.177541,0.06357,true,true
+Two-Table,1,FreeJoin-CBO (Cost-Guarded),1.416208,0.99553,false,true
+Two-Table,8,DataFusion-56-Native,2.296167,1.00000,false,true
+Two-Table,8,Forced-WCOJ-Trie,14.288041,0.16071,true,true
+Two-Table,8,FreeJoin-CBO (Cost-Guarded),2.209583,1.03919,false,true
+Two-Table,1,DuckDB-2.0.1,2.349958,0.59996,false,true
+Two-Table,8,DuckDB-2.0.1,1.639791,1.40028,false,true

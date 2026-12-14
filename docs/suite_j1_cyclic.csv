@@ -1,0 +1,33 @@
+query,threads,contender,exec_ms,intermediate_rows,speedup_vs_df,verified
+Triangle,1,DataFusion-56-Native,542.137083,24857250,1.00000,true
+Triangle,1,Textbook-Eager-WCOJ,15.469458,0,35.04564,true
+Triangle,1,FreeJoin-COLT (WCOJ),4.700417,0,115.33808,true
+Triangle,8,DataFusion-56-Native,484.149792,24857250,1.00000,true
+Triangle,8,Textbook-Eager-WCOJ,7.127791,0,67.92424,true
+Triangle,8,FreeJoin-COLT (WCOJ),1.916791,0,252.58351,true
+4-Cycle,1,DataFusion-56-Native,162.245792,25097250,1.00000,true
+4-Cycle,1,Textbook-Eager-WCOJ,25.227209,0,6.43138,true
+4-Cycle,1,FreeJoin-COLT (WCOJ),12.023792,0,13.49373,true
+4-Cycle,8,DataFusion-56-Native,88.923125,25097250,1.00000,true
+4-Cycle,8,Textbook-Eager-WCOJ,8.896292,0,9.99553,true
+4-Cycle,8,FreeJoin-COLT (WCOJ),2.912750,0,30.52892,true
+4-Clique,1,DataFusion-56-Native,577.382458,24863599,1.00000,true
+4-Clique,1,Textbook-Eager-WCOJ,29.180083,0,19.78687,true
+4-Clique,1,FreeJoin-COLT (WCOJ),9.250709,0,62.41494,true
+4-Clique,8,DataFusion-56-Native,549.382250,24863599,1.00000,true
+4-Clique,8,Textbook-Eager-WCOJ,17.975458,0,30.56291,true
+4-Clique,8,FreeJoin-COLT (WCOJ),3.578458,0,153.52486,true
+Bowtie,1,DataFusion-56-Native,665.725667,25087650,1.00000,true
+Bowtie,1,Textbook-Eager-WCOJ,28.945625,0,22.99918,true
+Bowtie,1,FreeJoin-COLT (WCOJ),11.465709,0,58.06232,true
+Bowtie,8,DataFusion-56-Native,509.064750,25087650,1.00000,true
+Bowtie,8,Textbook-Eager-WCOJ,10.538916,0,48.30333,true
+Bowtie,8,FreeJoin-COLT (WCOJ),3.559583,0,143.01247,true
+Triangle,1,DuckDB-2.0.1,2.068750,48000,262.06022,true
+Triangle,8,DuckDB-2.0.1,1.711666,48000,282.85296,true
+4-Cycle,1,DuckDB-2.0.1,3.340417,96000,48.57052,true
+4-Cycle,8,DuckDB-2.0.1,3.136125,96000,28.35446,true
+4-Clique,1,DuckDB-2.0.1,253.392250,24876399,2.27861,true
+4-Clique,8,DuckDB-2.0.1,302.036791,41505759,1.81892,true
+Bowtie,1,DuckDB-2.0.1,4.642833,134400,143.38781,true
+Bowtie,8,DuckDB-2.0.1,3.698833,134400,137.62848,true

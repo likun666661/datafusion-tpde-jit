@@ -1,0 +1,12 @@
+[package]
+name = "freejoin-bench"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+arrow.workspace = true
+datafusion.workspace = true
+tokio.workspace = true
+csv = "1"
+serde_json = "1"
+datafusion-freejoin-cbo = { path = "../datafusion-freejoin-cbo" }

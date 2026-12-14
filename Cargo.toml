@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tpde-aarch64", "crates/datafusion-tpde-jit", "crates/jit-bench"]
+members = ["crates/tpde-aarch64", "crates/datafusion-tpde-jit", "crates/jit-bench", "crates/datafusion-freejoin-cbo", "crates/freejoin-bench"]
 resolver = "3"
 
 [workspace.package]

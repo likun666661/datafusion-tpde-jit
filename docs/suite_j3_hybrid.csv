@@ -1,0 +1,9 @@
+query,threads,contender,exec_ms,speedup_vs_df,verified
+Hybrid,1,DataFusion-56-Native,581.555791,1.00000,true
+Hybrid,1,Textbook-Eager-WCOJ,18.090958,32.14621,true
+Hybrid,1,FreeJoin-COLT + SIP,10.602625,54.85017,true
+Hybrid,8,DataFusion-56-Native,489.823167,1.00000,true
+Hybrid,8,Textbook-Eager-WCOJ,8.409000,58.24987,true
+Hybrid,8,FreeJoin-COLT + SIP,3.856417,127.01509,true
+Hybrid,1,DuckDB-2.0.1,32.354167,17.97468,true
+Hybrid,8,DuckDB-2.0.1,23.322667,21.00202,true
